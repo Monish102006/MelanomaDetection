@@ -3349,6 +3349,168 @@ textarea.form-input-clean {
   }
 }
 
+/* ===================================================================
+   Clinical workspace refresh
+   Purposeful hierarchy for image review, patient context, and audit-ready
+   findings. This uses quiet surfaces and reserves strong colour for actions
+   and clinically meaningful status only.
+   =================================================================== */
+:root {
+  --primary: #3f7561;
+  --primary-hover: #315e4d;
+  --primary-light: #e1ede6;
+  --primary-border: #b4cdbc;
+  --background: #f3f7f4;
+  --surface: #ffffff;
+  --surface-raised: #e9f0eb;
+  --bg-subtle: #e9f0eb;
+  --bg-input: #ffffff;
+  --text-primary: #172421;
+  --text-secondary: #596a61;
+  --text-muted: #7b8c82;
+  --border: #d5e1d9;
+  --border-subtle: #e5ece7;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --shadow-sm: none;
+  --shadow-md: 0 12px 28px rgba(23, 36, 33, 0.10);
+  --sidebar-width: 258px;
+  --header-height: 68px;
+  --max-width: 1360px;
+}
+
+body { background-color: var(--background); }
+
+.card {
+  box-shadow: none;
+  border-color: var(--border);
+}
+
+.page-container { padding: 36px 44px 52px; }
+
+.sidebar {
+  background: #203a2f;
+  border-right: 0;
+}
+
+.sidebar-brand,
+.sidebar-footer {
+  background: #203a2f;
+  border-color: rgba(225, 237, 230, 0.13);
+}
+
+.sidebar-brand-icon {
+  background: #e1ede6;
+  border: 0;
+  color: #0c665d;
+  border-radius: 50%;
+}
+
+.sidebar-brand-text { color: #ffffff; }
+.sidebar-brand-text span { color: #b6cdbf; }
+.nav-section-title { color: #9db3a7; letter-spacing: 0.04em; }
+.nav-item { border-left: 0; color: #cad8d0; border-radius: 5px; }
+.nav-item:hover { background: #2e5042; color: #ffffff; }
+.nav-item.active { background: #e1ede6; color: #203a2f; border-left: 0; }
+.nav-icon { color: #a8c1b3; }
+.nav-item:hover .nav-icon { color: #ffffff; }
+.nav-item.active .nav-icon { color: #0c665d; }
+.sidebar-user-info { background: #2e5042; border: 0; }
+.sidebar-user-info:hover { background: #39604f; }
+.sidebar-user-name { color: #ffffff; }
+
+.header {
+  background: #ffffff;
+  border-bottom-color: var(--border);
+  padding: 0 44px;
+}
+
+.header-breadcrumb .current { font-weight: 700; color: var(--text-primary); }
+
+.btn {
+  border-radius: 6px;
+  box-shadow: none;
+  font-weight: 650;
+}
+
+.btn-primary { background: var(--primary); border-color: var(--primary); }
+.btn-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); transform: none; }
+.btn-secondary:hover:not(:disabled), .btn-outline:hover:not(:disabled) { transform: none; background: var(--bg-subtle); }
+
+/* Dashboard: current activity first, education second. */
+.home-hero-card {
+  background: #203a2f;
+  border: 0;
+  border-radius: 10px;
+  box-shadow: none;
+  padding: 42px 46px;
+  margin-bottom: 38px;
+}
+
+.home-hero-content { max-width: 670px; }
+.home-hero-title { color: #ffffff; font-size: clamp(2rem, 3vw, 2.8rem); letter-spacing: -0.03em; }
+.home-hero-subtitle { color: #cad8d0; font-size: 15px; max-width: 56ch; }
+.home-hero-card .btn-secondary { background: transparent; border-color: #b0c8bb; color: #ffffff; }
+.home-hero-card .btn-secondary:hover:not(:disabled) { background: #2e5042; }
+.home-section { margin-bottom: 42px; }
+.section-title { font-size: 21px; letter-spacing: -0.02em; }
+.latest-check-card, .latest-check-empty { border-left: 4px solid var(--primary); }
+.latest-check-status-badge { letter-spacing: 0.02em; }
+.latest-check-empty-icon, .abcde-badge-pill { border-radius: 50%; border: 0; background: var(--primary-light); }
+.abcde-compact-grid { gap: 10px; }
+.abcde-compact-card { border-radius: 8px; box-shadow: none; min-height: 210px; }
+.abcde-compact-card:hover { transform: none; border-color: var(--primary); box-shadow: inset 0 -3px 0 var(--primary); }
+
+/* Upload: one dominant image operation, supporting context alongside it. */
+.page-header-clean { margin-bottom: 30px; }
+.page-title-clean { font-size: 30px; letter-spacing: -0.03em; }
+.skin-check-grid { grid-template-columns: minmax(0, 1.4fr) minmax(280px, 0.6fr); gap: 18px; }
+.upload-card-wrapper { padding: 18px; }
+.upload-dropzone-premium { min-height: 350px; background: #fafcfb; border: 2px dashed #aec1b5; }
+.upload-dropzone-premium:hover, .upload-dropzone-premium.drag-active { background: var(--primary-light); border-color: var(--primary); }
+.upload-icon-circle { width: 64px; height: 64px; background: var(--primary-light); border: 0; }
+.upload-prompt-title { font-size: 21px; }
+.upload-instructions-card { background: #e9f0eb; border: 0; }
+.instructions-header { border-bottom-color: #d0ded5; }
+.instructions-specs-box { background: #ffffff; border: 0; }
+.location-pill { border-radius: 5px; padding: 7px 12px; }
+.location-pill.active { background: var(--primary-light); }
+.preview-image-box { border-radius: 7px; }
+.preview-file-bar { background: #f5f8f7; }
+
+/* Results: image review is a working surface, not a document surrounded by cards. */
+.report-page-wrapper { max-width: 1240px; }
+.report-action-bar.top-bar { margin-bottom: 16px; }
+.report-sheet { padding: 34px; gap: 32px; border-radius: 10px; }
+.report-document-header { border-bottom-color: var(--border); }
+.report-main-title { font-size: 30px; letter-spacing: -0.03em; }
+.report-section-heading { border-bottom: 0; padding-bottom: 0; font-size: 20px; }
+.assessment-summary-grid { gap: 10px; }
+.summary-stat-box { background: #f3f7f5; border: 0; border-radius: 7px; min-height: 96px; justify-content: center; }
+.assessment-meaning-card { background: #edf3f1; border-left-color: var(--primary); }
+.report-image-viewport, .compare-image-box { border: 0; border-radius: 7px; }
+.tab-pill, .filter-btn { border-radius: 5px; }
+.tab-pill.active { background: var(--primary); color: #ffffff; }
+.abcde-report-item, .next-steps-card { border-radius: 7px; box-shadow: none; }
+.abcde-circle-badge { border: 0; }
+.explainability-note-box { background: #edf3f1; }
+
+@media (max-width: 992px) {
+  .page-container { padding: 28px 24px 42px; }
+  .header { padding: 0 24px; }
+  .skin-check-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 640px) {
+  .page-container { padding: 22px 16px 36px; }
+  .header { padding: 0 16px; }
+  .home-hero-card { padding: 30px 24px; }
+  .report-sheet { padding: 22px 18px; }
+  .report-main-title { font-size: 25px; }
+}
+
 /* ==========================================================================
    DESKTOP SIDEBAR COLLAPSE & EXPAND
    ========================================================================== */
@@ -4558,4 +4720,81 @@ html.dark,
   border-color: var(--primary);
   color: var(--primary);
   background: rgba(14, 165, 233, 0.06);
+}
+
+/* Text-first clinical navigation. The sidebar intentionally avoids icon
+   libraries, capsule selection states, and all-caps micro-navigation. */
+.sidebar-brand { min-height: 86px; padding: 24px; }
+.sidebar-brand-text { font-size: 20px; letter-spacing: -0.035em; }
+.sidebar-brand-text span { font-weight: 500; }
+.sidebar-brand-monogram { color: #ffffff; font-size: 19px; font-weight: 750; letter-spacing: -0.05em; }
+.sidebar-nav { padding: 26px 14px; gap: 30px; }
+.nav-section-group { gap: 5px; }
+.nav-section-title {
+  padding: 0 10px 7px;
+  color: #a0b4a8;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.nav-item {
+  position: relative;
+  min-height: 40px;
+  padding: 9px 12px;
+  color: #cad8d0;
+  font-size: 14px;
+  font-weight: 500;
+  border-radius: 4px;
+}
+.nav-item::before {
+  content: "";
+  position: absolute;
+  left: -2px;
+  top: 9px;
+  bottom: 9px;
+  width: 2px;
+  background: transparent;
+}
+.nav-item.active { background: transparent; color: #ffffff; font-weight: 700; }
+.nav-item.active::before { background: #b6cdbf; }
+.nav-item:hover { background: rgba(225, 237, 230, 0.08); }
+.sidebar-footer { padding: 16px 14px; }
+.sidebar-user-info { border-radius: 4px; }
+.sidebar-signout-btn { color: #cad8d0 !important; }
+.sidebar-signout-btn:hover { color: #ffffff !important; background: rgba(225, 237, 230, 0.08) !important; }
+.nav-label-collapsed { font-size: 13px; font-weight: 700; }
+
+/* Typography has two deliberate jobs: Fraunces makes clinical summaries feel
+   considered; DM Sans keeps dense controls and measurements highly readable. */
+body,
+button,
+input,
+select,
+textarea,
+.font-manrope {
+  font-family: "DM Sans", "Segoe UI", sans-serif;
+}
+
+h1, h2, h3,
+.page-title-clean,
+.home-hero-title,
+.section-title,
+.report-main-title,
+.instructions-gate-title,
+.upload-prompt-title,
+.instructions-title {
+  font-family: "Fraunces", Georgia, serif;
+  font-variation-settings: "opsz" 80, "SOFT" 20;
+  font-weight: 600;
+  letter-spacing: -0.035em;
+}
+
+.home-hero-title { line-height: 1.02; }
+.report-main-title { line-height: 1.08; }
+.sidebar-brand-text { font-family: "DM Sans", "Segoe UI", sans-serif; font-weight: 700; }
+.nav-item, .btn, .context-label, .summary-stat-label { letter-spacing: -0.01em; }
+
+@media (max-width: 992px) {
+  .sidebar-brand { min-height: 76px; }
 }

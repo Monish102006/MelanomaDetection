@@ -5,7 +5,7 @@ import json
 import logging
 from time import perf_counter
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
@@ -455,7 +455,7 @@ Return valid JSON only:
         all_ordered_actions = [
             "validate_image",
             "classify_image",
-            "assess_evolution" if state.historical_images else None,
+            "assess_evolution" if self._has_longitudinal_baseline(state) else None,
             "apply_abcde_fusion",
             "retrieve_evidence",
             "generate_explanation",
@@ -552,7 +552,15 @@ Return valid JSON only:
             historical_images=historical_images or [],
             clinical_context={
                 key: value for key, value in (clinical_context or {}).items()
-                if key in {"history", "patient_history", "patient_id"}
+                if key in {
+                    "history",
+                    "patient_history",
+                    "patient_id",
+                    "doctor_diameter_mm",
+                    "historical_timestamps",
+                    "current_timestamp",
+                    "image_timestamps",
+                }
             },
         )
 
@@ -611,14 +619,12 @@ Return valid JSON only:
                         scale_method=scale_method,
                         scale_reference_mm=scale_reference_mm,
                         scale_reference_key=scale_reference_key,
+                        doctor_diameter_mm=state.clinical_context.get("doctor_diameter_mm"),
                     )
                 elif action == "refine_and_reclassify":
                     self.vision.refine_and_reclassify(state)
                 elif action == "assess_evolution":
-                    ev_result = self.clinical.assess_evolution(
-                        state.historical_images + [state.image_path],
-                        config=self._explainability_cfg,
-                    )
+                    ev_result = self._run_evolution_assessment(state)
                     state.clinical_context["evolution"] = ev_result
                     state.record(
                         self.clinical.name,
@@ -755,7 +761,7 @@ Return valid JSON only:
             return ["classify_image"], "vision_required"
         if self._should_adapt_from_gradcam(state):
             return ["refine_and_reclassify"], "gradcam_visual_misaligned"
-        if state.historical_images and "evolution" not in state.clinical_context:
+        if self._has_longitudinal_baseline(state) and "evolution" not in state.clinical_context:
             return ["assess_evolution"], "historical_images_present"
         if "E" not in state.abcde:
             return ["request_clinical_context"], "missing_evolution"
@@ -792,6 +798,90 @@ Return valid JSON only:
             reason = str(mind_decision.get("reason") or fallback_reason)
             return str(mind_decision["action"]), reason
         return allowed_actions[0], fallback_reason
+
+    @staticmethod
+    def _has_longitudinal_baseline(state: CaseState) -> bool:
+        if state.historical_images:
+            return True
+        history = state.clinical_context.get("patient_history") or []
+        if not history:
+            return False
+        curr_d = state.clinical_context.get("doctor_diameter_mm")
+        if curr_d is None:
+            diam = state.physical_measurements.get("diameter")
+            curr_d = diam.value if (diam is not None and diam.calibrated and diam.value) else None
+        if not curr_d:
+            return False
+        return any(
+            isinstance(h, dict) and (h.get("doctor_diameter_mm") or h.get("diameter_mm"))
+            for h in history
+        )
+
+    def _run_evolution_assessment(self, state: CaseState) -> Dict[str, Any]:
+        all_paths = list(dict.fromkeys(list(state.historical_images) + [state.image_path]))
+        cc = state.clinical_context or {}
+        raw_ts = cc.get("historical_timestamps")
+        ts_map = cc.get("image_timestamps") if isinstance(cc.get("image_timestamps"), dict) else {}
+        if "current_timestamp" in cc:
+            curr_ts = cc.get("current_timestamp")
+        elif cc.get("patient_history"):
+            curr_ts = datetime.now(timezone.utc).isoformat()
+        else:
+            curr_ts = None
+        if isinstance(raw_ts, list) and len(raw_ts) == len(all_paths):
+            timestamps = list(raw_ts)
+        else:
+            timestamps = [curr_ts if path == state.image_path else ts_map.get(str(path)) for path in all_paths]
+
+        timeline_entries: List[Dict[str, Any]] = []
+        for entry in cc.get("patient_history") or []:
+            if not isinstance(entry, dict):
+                continue
+            diag = entry.get("diagnosis") if isinstance(entry.get("diagnosis"), dict) else {}
+            diag_meta = diag.get("metadata") if isinstance(diag.get("metadata"), dict) else {}
+            diag_info = diag.get("diagnosis") if isinstance(diag.get("diagnosis"), dict) else {}
+            lesion_meas = (diag.get("measurements") or {}).get("lesion", {}) if isinstance(diag.get("measurements"), dict) else {}
+            entry_cc = entry.get("clinical_context") if isinstance(entry.get("clinical_context"), dict) else {}
+            timeline_entries.append({
+                "timestamp": entry.get("timestamp") or diag_meta.get("timestamp"),
+                "doctor_diameter_mm": entry.get("doctor_diameter_mm") or entry_cc.get("doctor_diameter_mm"),
+                "diameter_mm": entry.get("diameter_mm") or lesion_meas.get("diameter_mm"),
+                "prediction": entry.get("prediction") or diag_info.get("prediction"),
+            })
+
+        curr_diam = state.physical_measurements.get("diameter")
+        timeline_entries.append({
+            "timestamp": curr_ts,
+            "doctor_diameter_mm": cc.get("doctor_diameter_mm"),
+            "diameter_mm": curr_diam.value if (curr_diam is not None and curr_diam.calibrated) else None,
+            "prediction": state.classification.get("prediction") if state.classification else None,
+        })
+
+        result = self.clinical.assess_evolution(
+            all_paths,
+            timestamps=timestamps,
+            config=self._explainability_cfg,
+            timeline_entries=timeline_entries,
+        )
+        comparison = result.setdefault("comparison", {})
+        compared_paths = comparison.pop("_image_paths", all_paths)
+        compared_timestamps = comparison.pop("_image_timestamps", dict(zip(all_paths, timestamps)))
+        sources = cc.get("image_sources") or {}
+        comparison["images"] = []
+        for path in compared_paths:
+            metadata = sources.get(path, {})
+            timestamp = compared_timestamps.get(path)
+            comparison["images"].append({
+                "upload_id": metadata.get("upload_id"),
+                "analysis_id": metadata.get("analysis_id"),
+                "image_name": metadata.get("image_name") or Path(path).name,
+                "image_url": metadata.get("image_url") or f"/static/uploads/{Path(path).name}",
+                "source": metadata.get("source") or ("current_upload" if path == state.image_path else "patient_history"),
+                "role": metadata.get("role") or ("primary" if path == state.image_path else "additional"),
+                "timestamp": timestamp,
+                "timeline_status": metadata.get("timeline_status") or ("recorded" if timestamp else "skipped"),
+            })
+        return result
 
     def _should_adapt_from_gradcam(self, state: CaseState) -> bool:
         """Evaluate Grad-CAM visual attention metrics to determine if reclassification is warranted."""

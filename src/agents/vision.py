@@ -35,13 +35,48 @@ class VisionAgent:
             state.record(self.name, "validate_image", "failed", "image_decode", tool=True)
         return state
 
-    def analyze(self, state: CaseState, *, save_mask: bool = False, scale_method: str = "auto", scale_reference_mm: Optional[float] = None, scale_reference_key: Optional[str] = None) -> CaseState:
+    def analyze(self, state: CaseState, *, save_mask: bool = False, scale_method: str = "auto", scale_reference_mm: Optional[float] = None, scale_reference_key: Optional[str] = None, doctor_diameter_mm: Optional[float] = None) -> CaseState:
         """Run existing Swin, SegFormer, CV, calibration and optional Grad-CAM tools once."""
-        result = self._engine_instance().diagnose(state.image_path, save_mask=save_mask, request_id=state.analysis_id, scale_method=scale_method, scale_reference_mm=scale_reference_mm, scale_reference_key=scale_reference_key)
+        doc_d = self._number(doctor_diameter_mm if doctor_diameter_mm is not None else state.clinical_context.get("doctor_diameter_mm"))
+        if doc_d is not None and doc_d <= 0:
+            doc_d = None
+        diagnose_kwargs: Dict[str, Any] = {
+            "save_mask": save_mask,
+            "request_id": state.analysis_id,
+            "scale_method": scale_method,
+            "scale_reference_mm": scale_reference_mm,
+            "scale_reference_key": scale_reference_key,
+        }
+        if doc_d is not None:
+            diagnose_kwargs["doctor_diameter_mm"] = doc_d
+        result = self._engine_instance().diagnose(state.image_path, **diagnose_kwargs)
         state.diagnosis_result = result
         state.classification = {"prediction": result.diagnosis.prediction, "confidence": result.diagnosis.confidence, "probabilities": result.probabilities}
         state.uncertainty.classification = float(result.diagnosis.confidence) / 100.0
-        lesion = result.measurements.get("lesion", {})
+        lesion = result.measurements.setdefault("lesion", {}) if isinstance(result.measurements, dict) else {}
+        if doc_d is not None and isinstance(lesion, dict):
+            lesion["diameter_mm"] = round(doc_d, 2)
+            lesion["diameter_source"] = "doctor"
+            cf = getattr(result, "clinical_features", None)
+            if isinstance(cf, dict):
+                diam_fs = cf.get("diameter")
+                d_px = self._number(lesion.get("diameter_px")) or 0.0
+                norm_score = round(float(min(1.0, max(0.0, (doc_d - 3.0) / 7.0))), 3)
+                details = {"diameter_mm": round(doc_d, 2), "diameter_px": round(d_px, 1), "unit": "mm", "calibrated": True, "source": "doctor"}
+                if diam_fs is not None and hasattr(diam_fs, "score_numeric"):
+                    diam_fs.score_numeric = norm_score
+                    diam_fs.score_label = f"{doc_d:.1f} mm"
+                    if hasattr(diam_fs, "details") and isinstance(diam_fs.details, dict):
+                        diam_fs.details.update(details)
+                else:
+                    from ..engine.diagnosis import FeatureScore
+                    cf["diameter"] = FeatureScore(name="diameter", score_numeric=norm_score, score_label=f"{doc_d:.1f} mm", details=details)
+            ci = getattr(result, "clinical_interpretations", None)
+            if isinstance(ci, dict):
+                if doc_d >= 6.0:
+                    ci["diameter"] = f"Clinician-measured diameter {doc_d:.1f} mm exceeds the 6 mm ABCDE D-criterion threshold. Professional evaluation is recommended."
+                else:
+                    ci["diameter"] = f"Clinician-measured diameter {doc_d:.1f} mm is below the 6 mm threshold for the D-criterion. Continue monitoring for changes."
         state.segmentation = {"status": result.segmentation.status, "area_px": result.segmentation.area_px, "perimeter_px": result.segmentation.perimeter_px, "mask_path": result.segmentation.mask_path, "mask_consistency": self._mask_consistency(result)}
         state.uncertainty.segmentation = state.segmentation["mask_consistency"]
         state.gradcam = result.explainability.model_dump() if hasattr(result.explainability, "model_dump") else {}
@@ -61,10 +96,14 @@ class VisionAgent:
         calibration = result.scale_calibration.model_dump() if result.scale_calibration else {}
         state.calibration = calibration
         calibrated = bool(calibration.get("calibration_valid"))
-        state.uncertainty.calibration = float(calibration.get("calibration_confidence", 0.0)) if calibrated else 0.0
-        state.physical_measurements["diameter"] = Measurement(self._number(lesion.get("diameter_mm")) if calibrated else None, "mm", calibrated, calibration.get("calibration_method", "none"), None if calibrated else calibration.get("calibration_reason", "No valid calibration"))
+        if doc_d is not None:
+            state.uncertainty.calibration = 1.0
+            state.physical_measurements["diameter"] = Measurement(round(doc_d, 2), "mm", True, "clinician_measurement")
+        else:
+            state.uncertainty.calibration = float(calibration.get("calibration_confidence", 0.0)) if calibrated else 0.0
+            state.physical_measurements["diameter"] = Measurement(self._number(lesion.get("diameter_mm")) if calibrated else None, "mm", calibrated, calibration.get("calibration_method", "none"), None if calibrated else calibration.get("calibration_reason", "No valid calibration"))
         self._build_authoritative_abcde(state, result)
-        state.record(self.name, "analyze_image", "completed", "vision_observation", {"classification_confidence": result.diagnosis.confidence, "segmentation_quality": state.segmentation["mask_consistency"], "calibrated": calibrated}, tool=True)
+        state.record(self.name, "analyze_image", "completed", "vision_observation", {"classification_confidence": result.diagnosis.confidence, "segmentation_quality": state.segmentation["mask_consistency"], "calibrated": calibrated or doc_d is not None}, tool=True)
         return state
 
     def _ensure_gradcam_visual(self, state: CaseState, result: Any) -> None:
@@ -242,7 +281,16 @@ class VisionAgent:
             state.abcde[criterion] = ABCDEFeature(criterion, "available", result.measurements.get(key, {}), feature.score_label if feature else None)
         mm, px = state.physical_measurements["diameter"], state.pixel_measurements["diameter"]
         raw = {"pixel_diameter": px.__dict__, "physical_diameter": mm.__dict__}
-        interpretation = "Calibrated physical diameter is available." if (mm.calibrated and mm.value is not None and mm.value > 0) else "Physical diameter is unavailable; pixel size must not be compared with millimetre thresholds."
-        d_avail = "available" if (mm.calibrated and mm.value is not None and mm.value > 0) else "unavailable"
+        has_mm = bool(mm.calibrated and mm.value is not None and mm.value > 0)
+        if has_mm and mm.method == "clinician_measurement":
+            threshold_note = "exceeds" if mm.value >= 6.0 else "is below"
+            interpretation = (
+                f"Clinician-measured diameter {mm.value:.1f} mm {threshold_note} the 6 mm ABCDE D-criterion threshold."
+            )
+        elif has_mm:
+            interpretation = "Calibrated physical diameter is available."
+        else:
+            interpretation = "Physical diameter is unavailable; pixel size must not be compared with millimetre thresholds."
+        d_avail = "available" if has_mm else "unavailable"
         state.abcde["D"] = ABCDEFeature("D", d_avail, raw, interpretation, mm.reason_unavailable)
         state.uncertainty.abcde = min(state.uncertainty.segmentation, state.uncertainty.calibration or 0.5)

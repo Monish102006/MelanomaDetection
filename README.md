@@ -165,7 +165,10 @@ pip install -r requirements.txt
    - `GEMINI_API_KEY`: Google Gemini API key for clinical explanation synthesis and orchestrator cognitive deliberation.
    - `QDRANT_URL`: URL for the Qdrant vector database (defaults to in-memory local storage if omitted, or `http://localhost:6333`).
    - `QDRANT_API_KEY`: API key if connecting to a remote Qdrant Cloud cluster.
-   - `MONGODB_URI`: MongoDB connection string for user accounts and patient records (defaults to `mongodb://localhost:27017`).
+   - `MONGO_URI` (or `MONGODB_URI`): MongoDB connection string for user accounts and patient records. Set it explicitly; there is no automatic local-server connection. Existing process environment variables take precedence over `.env` values.
+   - `MONGO_DB_NAME`: optional database override. Otherwise the URI's database name is used, falling back to `melanoma_db` when the URI has none. Set `MONGO_DB_NAME=melanoma_db` to keep using that database if your URI names a different one.
+
+For Atlas, allow the API host's public IP in **Network Access** and ensure outbound TCP port 27017 is reachable. Run the API in a terminal with network access. A timeout to every Atlas replica cannot be fixed by switching database drivers or increasing retries. `/api/health` reports `mongodb_connected` and credential-free `mongodb_diagnostics` with the last failure category and a suggested check. Timeout and pooling settings can be overridden with `MONGO_SERVER_SELECTION_TIMEOUT_MS`, `MONGO_CONNECT_TIMEOUT_MS`, `MONGO_SOCKET_TIMEOUT_MS`, `MONGO_POOL_WAIT_TIMEOUT_MS`, and `MONGO_MAX_POOL_SIZE` (positive integers).
 
 ---
 

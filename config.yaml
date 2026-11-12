@@ -23,8 +23,8 @@ preprocessing:
 # Technical input gate only; these are conservative baselines and should be
 # calibrated against representative validation images before production use.
 quality:
-  min_width: 256
-  min_height: 256
+  min_width: 32
+  min_height: 32
   max_aspect_ratio: 4.0
   min_laplacian_variance: 0.0
   max_extreme_pixel_ratio: 0.98

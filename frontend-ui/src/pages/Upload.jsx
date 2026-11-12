@@ -61,8 +61,8 @@ function decodeImage(file) {
     image.onload = () => {
       URL.revokeObjectURL(url);
       const ratio = Math.max(image.width / image.height, image.height / image.width);
-      if (image.width < 256 || image.height < 256) {
-        reject(new Error('Image resolution is too low (< 256px). Please upload a clearer photo.'));
+      if (image.width < 32 || image.height < 32) {
+        reject(new Error('Image resolution is too small (< 32px). Please upload a valid photo.'));
       } else if (ratio > 4) {
         reject(new Error('The image aspect ratio is too extreme. Please upload a centered photo.'));
       } else {
@@ -75,6 +75,79 @@ function decodeImage(file) {
     };
     image.src = url;
   });
+}
+
+function TimelineInput({ value, onChange, idPrefix, label = 'Image timeline', primary = false }) {
+  const current = value || { mode: primary ? 'now' : '', date: '', amount: '' };
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+      <label htmlFor={`${idPrefix}-mode`} style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: 500 }}>
+        {label}:
+      </label>
+      <select
+        id={`${idPrefix}-mode`}
+        className="form-input-clean"
+        value={current.mode}
+        aria-required={!primary}
+        onChange={(e) => onChange({ ...current, mode: e.target.value, date: '', amount: '' })}
+        style={{ fontSize: '12px', padding: '4px 8px', width: 'auto', minWidth: '150px' }}
+      >
+        {primary
+          ? <option value="now">Current time (default)</option>
+          : <option value="" disabled>Choose timeline or skip</option>}
+        {!primary && <option value="skip">Skip timeline (unknown date)</option>}
+        <option value="date">Exact date</option>
+        <option value="months">Months ago</option>
+        <option value="years">Years ago</option>
+      </select>
+      {current.mode === 'date' && (
+        <input
+          id={`${idPrefix}-date`}
+          type="date"
+          max={new Date().toISOString().split('T')[0]}
+          className="form-input-clean"
+          value={current.date || ''}
+          aria-label={`${label}: exact date`}
+          onChange={(e) => onChange({ ...current, date: e.target.value })}
+          style={{ fontSize: '12px', padding: '4px 8px', width: 'auto' }}
+        />
+      )}
+      {(current.mode === 'months' || current.mode === 'years') && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <input
+            id={`${idPrefix}-amount`}
+            type="number"
+            min="0"
+            max={current.mode === 'years' ? '100' : '1200'}
+            step={current.mode === 'years' ? '0.1' : '0.5'}
+            className="form-input-clean"
+            placeholder={current.mode === 'months' ? 'e.g. 6' : 'e.g. 1.5'}
+            value={current.amount ?? ''}
+            aria-label={`${label}: ${current.mode} ago`}
+            onChange={(e) => onChange({ ...current, amount: e.target.value })}
+            style={{ fontSize: '12px', padding: '4px 8px', width: '92px' }}
+          />
+          <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+            {current.mode === 'months' ? 'month(s) ago' : 'year(s) ago'}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function serializeTimeline(tl) {
+  if (!tl || !tl.mode) return null;
+  if (tl.mode === 'now' || tl.mode === 'skip') return { mode: tl.mode };
+  if (tl.mode === 'date') {
+    return tl.date ? { mode: 'date', value: tl.date } : null;
+  }
+  if (tl.mode === 'months' || tl.mode === 'years') {
+    const num = parseFloat(tl.amount);
+    if (!Number.isFinite(num) || num < 0 || num > (tl.mode === 'years' ? 100 : 1200)) return null;
+    return { mode: tl.mode, value: num };
+  }
+  return null;
 }
 
 export default function Upload({ onAnalysisComplete, onNavigate }) {
@@ -160,7 +233,10 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
   const handlePatientIdChange = (rawId) => {
     const trimmed = rawId.trim();
     if (trimmed !== patientIdRef.current) {
-      setHistoricalFiles([]);
+      setHistoricalFiles((prev) => {
+        prev.forEach((item) => item?.preview && URL.revokeObjectURL(item.preview));
+        return [];
+      });
       setNotes('');
       if (historicalInputRef.current) historicalInputRef.current.value = '';
     }
@@ -209,6 +285,7 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
   };
 
   const [file, setFile] = useState(null);
+  const [primaryTimeline, setPrimaryTimeline] = useState({ mode: 'now', date: '', amount: '' });
   const [historicalFiles, setHistoricalFiles] = useState([]);
   const [preview, setPreview] = useState(null);
   const [dragOver, setDragOver] = useState(false);
@@ -227,6 +304,9 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
   const [scaleMethod, setScaleMethod] = useState('auto');
   const [lineLengthMm, setLineLengthMm] = useState('');
   const [coinKey, setCoinKey] = useState('us_penny');
+
+  // Doctor-entered diameter override (privileged users only, used when no calibration is available)
+  const [doctorDiameterMm, setDoctorDiameterMm] = useState('');
 
   const selectFile = useCallback(async (candidate) => {
     if (!candidate) return;
@@ -251,7 +331,11 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
   const clearFile = () => {
     if (preview) URL.revokeObjectURL(preview);
     setFile(null);
-    setHistoricalFiles([]);
+    setPrimaryTimeline({ mode: 'now', date: '', amount: '' });
+    setHistoricalFiles((prev) => {
+      prev.forEach((item) => item?.preview && URL.revokeObjectURL(item.preview));
+      return [];
+    });
     setPreview(null);
     setError(null);
     setWorkflowState('idle');
@@ -278,6 +362,16 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
       }
     }
     setPatientError(null);
+
+    if (!serializeTimeline(primaryTimeline)) {
+      setError('Enter the primary image timeline or select Current time.');
+      return;
+    }
+    const missingTimeline = historicalFiles.find(item => !serializeTimeline(item.timeline));
+    if (missingTimeline) {
+      setError(`${missingTimeline.file.name}: enter a timeline or explicitly choose Skip timeline.`);
+      return;
+    }
 
     setWorkflowState('analyzing');
     setCurrentStepIndex(0);
@@ -310,6 +404,11 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
         formData.append('scale_reference_mm', parseFloat(lineLengthMm));
       }
 
+      // Doctor-entered diameter override (privileged users only)
+      if (isPrivileged && doctorDiameterMm && parseFloat(doctorDiameterMm) > 0) {
+        formData.append('doctor_diameter_mm', parseFloat(doctorDiameterMm));
+      }
+
       // Attach patient context for privileged users
       if (isPrivileged && patientId.trim()) {
         formData.append('patient_id', patientId.trim());
@@ -325,9 +424,13 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
         formData.append('clinical_context_json', JSON.stringify(clinicalCtx));
       }
 
-      historicalFiles.forEach(hf => {
-        formData.append('historical_files', hf);
+      historicalFiles.forEach((item) => {
+        formData.append('historical_files', item.file);
       });
+
+      const currentTl = serializeTimeline(primaryTimeline);
+      const histTls = historicalFiles.map((item) => serializeTimeline(item.timeline));
+      formData.append('image_timelines_json', JSON.stringify({ current: currentTl, historical: histTls }));
 
       const result = await new Promise((resolve, reject) => {
         const request = new XMLHttpRequest();
@@ -346,7 +449,7 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
             }
             resolve(body);
           } else {
-            reject(new Error(body.detail?.message || 'The image could not be analyzed. Please try again.'));
+            reject(new Error(body.detail?.message || (typeof body.detail === 'string' ? body.detail : body.message) || 'The image could not be analyzed. Please try again.'));
           }
         };
         request.onerror = () => reject(new Error('The analysis service could not be reached. Please check the backend.'));
@@ -667,6 +770,16 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
                       </div>
                     </div>
 
+                    <div style={{ marginTop: '10px', padding: '10px 12px', background: 'var(--bg-main, #f8fafc)', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                      <TimelineInput
+                        idPrefix="primary-image-timeline"
+                        label="Primary image timeline (optional)"
+                        primary
+                        value={primaryTimeline}
+                        onChange={setPrimaryTimeline}
+                      />
+                    </div>
+
                     {/* Patient context — required for researcher/practitioner */}
                     {isPrivileged && (
                       <div className="upload-context-section patient-context-section">
@@ -882,6 +995,63 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
 
                     {/* Historical Images for Evolution */}
                     <div className="upload-context-section" style={{ background: 'var(--bg-card)', padding: '16px', borderRadius: '12px', border: '1px dashed var(--primary)', marginTop: '24px' }}>
+
+                      {/* Doctor-Entered Diameter — shown only to privileged users */}
+                      {isPrivileged && (
+                        <div className="upload-context-section" style={{ background: 'var(--bg-card)', padding: '14px', borderRadius: '10px', border: '1px solid var(--border)', marginBottom: '16px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
+                            <div style={{ background: 'var(--primary-bg)', color: 'var(--primary)', width: '30px', height: '30px', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                              <i className="fas fa-ruler-horizontal" aria-hidden="true"></i>
+                            </div>
+                            <div>
+                              <label className="context-label" htmlFor="upload-doctor-diameter" style={{ marginBottom: '2px', color: 'var(--primary)', fontSize: '14px' }}>
+                                Clinician-Measured Diameter (D)
+                              </label>
+                              <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                                Optional — enter the physically measured diameter if you have a calliper or ruler reading. Overrides auto-calibrated measurement.
+                              </div>
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                            <input
+                              id="upload-doctor-diameter"
+                              type="number"
+                              min="0.1"
+                              max="150"
+                              step="0.1"
+                              className="form-input-clean"
+                              placeholder="e.g. 7.5"
+                              value={doctorDiameterMm}
+                              onChange={(e) => setDoctorDiameterMm(e.target.value)}
+                              style={{ maxWidth: '180px' }}
+                              aria-describedby="doctor-diameter-hint"
+                            />
+                            <span style={{ fontSize: '13px', color: 'var(--text-muted)', fontWeight: 500 }}>mm</span>
+                            {doctorDiameterMm && parseFloat(doctorDiameterMm) > 0 && (
+                              <span
+                                id="doctor-diameter-hint"
+                                style={{
+                                  fontSize: '12px',
+                                  padding: '3px 10px',
+                                  borderRadius: '10px',
+                                  fontWeight: 600,
+                                  background: parseFloat(doctorDiameterMm) > 6 ? 'rgba(239,68,68,0.10)' : 'rgba(34,197,94,0.10)',
+                                  color: parseFloat(doctorDiameterMm) > 6 ? 'var(--danger,#ef4444)' : 'var(--accent-green)',
+                                  border: `1px solid ${parseFloat(doctorDiameterMm) > 6 ? 'rgba(239,68,68,0.3)' : 'rgba(34,197,94,0.3)'}`,
+                                }}
+                              >
+                                {parseFloat(doctorDiameterMm) > 6 ? '⚠ Exceeds 6 mm threshold' : '✓ Within 6 mm threshold'}
+                              </span>
+                            )}
+                          </div>
+                          {doctorDiameterMm && parseFloat(doctorDiameterMm) > 0 && (
+                            <div style={{ marginTop: '6px', fontSize: '11px', color: 'var(--text-muted)' }}>
+                              <i className="fas fa-info-circle" style={{ marginRight: 4 }}></i>
+                              This value will be used as the authoritative diameter (D) for the ABCDE assessment and fusion score.
+                            </div>
+                          )}
+                        </div>
+                      )}
                       <div style={{ display: 'flex', alignItems: 'center', marginBottom: '12px' }}>
                         <div style={{ background: 'var(--primary-bg)', color: 'var(--primary)', width: '32px', height: '32px', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', marginRight: '12px' }}>
                           <i className="fas fa-clock-rotate-left"></i>
@@ -991,18 +1161,84 @@ export default function Upload({ onAnalysisComplete, onNavigate }) {
                           if (invalidFile) {
                             setError(`${invalidFile.name}: ${validateFile(invalidFile)}`);
                             e.target.value = '';
-                            setHistoricalFiles([]);
                             return;
                           }
-                          setHistoricalFiles(candidates);
+                          const newItems = candidates.map((hf, idx) => ({
+                            id: `${Date.now()}-${idx}-${hf.name}`,
+                            file: hf,
+                            preview: URL.createObjectURL(hf),
+                            timeline: { mode: '', date: '', amount: '' },
+                          }));
+                          setHistoricalFiles((prev) => [...prev, ...newItems]);
+                          e.target.value = '';
                           setError(null);
                         }}
                         style={{ display: 'block', fontSize: '14px', width: '100%', padding: '8px', background: 'var(--bg-main)', borderRadius: '6px', border: '1px solid var(--border)' }}
                       />
                       {historicalFiles.length > 0 && (
-                        <div style={{ marginTop: '12px', fontSize: '13px', color: 'var(--primary)', fontWeight: '500', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <i className="fas fa-check-circle"></i>
-                          {historicalFiles.length} additional image(s) selected for this patient
+                        <div style={{ marginTop: '12px' }}>
+                          <div style={{ fontSize: '13px', color: 'var(--primary)', fontWeight: '500', display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
+                            <i className="fas fa-check-circle"></i>
+                            {historicalFiles.length} additional image(s) selected — enter each timeline or explicitly skip it:
+                          </div>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            {historicalFiles.map((item, idx) => (
+                              <div
+                                key={item.id}
+                                style={{
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: '8px',
+                                  padding: '10px',
+                                  background: 'var(--bg-main, #f8fafc)',
+                                  borderRadius: '8px',
+                                  border: '1px solid var(--border)',
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                                    <img
+                                      src={item.preview}
+                                      alt={item.file.name}
+                                      style={{ width: '40px', height: '40px', objectFit: 'cover', borderRadius: '6px', border: '1px solid var(--border)', flexShrink: 0 }}
+                                    />
+                                    <div style={{ minWidth: 0 }}>
+                                      <div style={{ fontSize: '13px', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                        {item.file.name}
+                                      </div>
+                                      <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                                        {(item.file.size / (1024 * 1024)).toFixed(2)} MB
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-outline text-danger"
+                                    onClick={() => {
+                                      setHistoricalFiles((prev) => {
+                                        const target = prev[idx];
+                                        if (target?.preview) URL.revokeObjectURL(target.preview);
+                                        return prev.filter((_, i) => i !== idx);
+                                      });
+                                    }}
+                                  >
+                                    Remove
+                                  </button>
+                                </div>
+                                <TimelineInput
+                                  idPrefix={`hist-timeline-${idx}`}
+                                  label={`Image ${idx + 2} timeline`}
+                                  value={item.timeline}
+                                  onChange={(nextTl) => {
+                                    setHistoricalFiles((prev) =>
+                                      prev.map((entry, i) => (i === idx ? { ...entry, timeline: nextTl } : entry))
+                                    );
+                                  }}
+                                />
+                              </div>
+                            ))}
+                          </div>
+                          <p className="timeline-help">Skipped dates stay unknown. These images are saved with this upload and compared visually for E; their order in time is not assumed.</p>
                         </div>
                       )}
                     </div>

@@ -14,6 +14,10 @@ export default function Results({ analysisResult, onNavigate }) {
   const [zoomModal, setZoomModal] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
+  // Patient evolution timeline state (loaded if this analysis belongs to a patient)
+  const [patientTimeline, setPatientTimeline] = useState([]);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+
   const handleNav = (target) => {
     if (onNavigate) { onNavigate(target); }
     else {
@@ -44,6 +48,31 @@ export default function Results({ analysisResult, onNavigate }) {
       .finally(() => { if (isMounted) setLoading(false); });
     return () => { isMounted = false; };
   }, [analysisResult, reportId, token]);
+
+  // Load patient timeline for Evolution (E) when analysis has a patient_id
+  useEffect(() => {
+    const patientId = currentResult?.patient_id;
+    if (!patientId || !token) {
+      setPatientTimeline([]);
+      return;
+    }
+    let isMounted = true;
+    setTimelineLoading(true);
+    fetch(`/api/patients/${encodeURIComponent(patientId)}/history`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data) => {
+        if (isMounted) setPatientTimeline(Array.isArray(data) ? data : []);
+      })
+      .catch(() => {
+        if (isMounted) setPatientTimeline([]);
+      })
+      .finally(() => {
+        if (isMounted) setTimelineLoading(false);
+      });
+    return () => { isMounted = false; };
+  }, [currentResult?.patient_id, token]);
 
   if (loading) {
     return (
@@ -88,7 +117,7 @@ export default function Results({ analysisResult, onNavigate }) {
     );
   }
 
-  const { diagnosis, explanation, report, evolution_assessment, original_image_url, analysis_id, timestamp, _customContext } = currentResult;
+  const { diagnosis, explanation, report, evolution_assessment, original_image_url, analysis_id, timestamp, _customContext, doctor_diameter_mm } = currentResult;
   const pred = diagnosis?.diagnosis?.prediction || 'Benign';
   const isMelanoma = pred === 'Melanoma';
   const confidence = Math.round(diagnosis?.diagnosis?.confidence || 0);
@@ -502,7 +531,22 @@ export default function Results({ analysisResult, onNavigate }) {
                   <h3 className="abcde-item-title">D &mdash; Diameter</h3>
                   <span className="abcde-item-metric">
                     Assessment: <strong>
-                      {hasPhysicalScale && measurements.diameter_mm
+                      {/* Priority: doctor-entered > calibrated > pixel */}
+                      {doctor_diameter_mm != null
+                        ? (
+                          <span style={{
+                            padding: '2px 10px',
+                            borderRadius: '10px',
+                            fontSize: '14px',
+                            fontWeight: 700,
+                            background: doctor_diameter_mm > 6 ? 'rgba(239,68,68,0.12)' : 'rgba(34,197,94,0.12)',
+                            color: doctor_diameter_mm > 6 ? 'var(--danger,#ef4444)' : 'var(--accent-green)',
+                            border: `1px solid ${doctor_diameter_mm > 6 ? 'rgba(239,68,68,0.3)' : 'rgba(34,197,94,0.3)'}`,
+                          }}>
+                            {doctor_diameter_mm} mm
+                          </span>
+                        )
+                        : hasPhysicalScale && measurements.diameter_mm
                         ? (
                           <span style={{
                             padding: '2px 10px',
@@ -522,7 +566,13 @@ export default function Results({ analysisResult, onNavigate }) {
                         ? `${measurements.diameter_px} px`
                         : 'Evaluated'}
                     </strong>
-                    {hasPhysicalScale && measurements.measurement_confidence && (
+                    {/* Source badge */}
+                    {doctor_diameter_mm != null && (
+                      <span style={{ marginLeft: '8px', fontSize: '11px', padding: '2px 7px', borderRadius: '8px', background: 'rgba(99,102,241,0.10)', color: 'var(--primary)', border: '1px solid rgba(99,102,241,0.3)' }}>
+                        <i className="fas fa-user-doctor" style={{ marginRight: 3 }}></i>Clinician entry
+                      </span>
+                    )}
+                    {!doctor_diameter_mm && hasPhysicalScale && measurements.measurement_confidence && (
                       <span style={{ marginLeft: '8px', color: 'var(--text-muted)', fontSize: '12px' }}>
                         (scale confidence {(measurements.measurement_confidence * 100).toFixed(1)}%)
                       </span>
@@ -531,7 +581,11 @@ export default function Results({ analysisResult, onNavigate }) {
                 </div>
               </div>
               <p className="abcde-item-explanation">
-                {hasPhysicalScale && measurements.diameter_mm
+                {doctor_diameter_mm != null
+                  ? doctor_diameter_mm > 6
+                    ? <>Clinician-measured diameter: <strong>{doctor_diameter_mm} mm</strong> — exceeds the 6 mm clinical benchmark. In-person dermatological evaluation is advised.</>
+                    : <>Clinician-measured diameter: <strong>{doctor_diameter_mm} mm</strong> — within the 6 mm threshold. Continue routine monitoring.</>
+                  : hasPhysicalScale && measurements.diameter_mm
                   ? measurements.diameter_mm > 6
                     ? <>Calibrated result: Physical diameter is <strong>{measurements.diameter_mm} mm</strong> — exceeds the 6 mm clinical benchmark. In-person dermatological evaluation is advised.
                         {/yolo/i.test(diagnosis?.scale_calibration?.method || '') && <em style={{ display: 'block', marginTop: 4, fontSize: '12px', color: 'var(--text-muted)' }}>(Calibrated automatically via YOLO reference detection)</em>}</>
@@ -546,13 +600,27 @@ export default function Results({ analysisResult, onNavigate }) {
                 <div className="abcde-circle-badge">E</div>
                 <div>
                   <h3 className="abcde-item-title">E &mdash; Evolution</h3>
-                  <span className="abcde-item-metric">Assessment: <strong>{evolution_assessment ? (evolution_assessment.status === 'clear_evolution' ? 'Clear Evolution' : evolution_assessment.status === 'possible_evolution' ? 'Possible Evolution' : evolution_assessment.status === 'no_significant_evolution' ? 'No Significant Evolution' : 'Unable to Assess') : (_customContext?.notes ? 'Patient History Provided' : 'Baseline Documented')}</strong></span>
+                  <span className="abcde-item-metric">
+                    Assessment: <strong>
+                      {evolution_assessment
+                        ? (evolution_assessment.status === 'clear_evolution' ? 'Clear Evolution'
+                          : evolution_assessment.status === 'possible_evolution' ? 'Possible Evolution'
+                          : evolution_assessment.status === 'no_significant_evolution' ? 'No Significant Evolution'
+                          : 'Unable to Assess')
+                        : (patientTimeline.length > 1 ? 'Timeline Available'
+                          : _customContext?.notes ? 'Patient History Provided'
+                          : 'Baseline Documented')}
+                    </strong>
+                  </span>
                 </div>
               </div>
               <div className="abcde-item-explanation">
+                {/* AI Longitudinal Assessment */}
                 {evolution_assessment ? (
                   <div style={{ marginTop: '8px' }}>
-                    <p style={{ margin: '0 0 8px 0', color: 'var(--text-primary)' }}><strong>AI Longitudinal Comparison:</strong> {evolution_assessment.observations?.join(' ')}</p>
+                    <p style={{ margin: '0 0 8px 0', color: 'var(--text-primary)' }}>
+                      <strong>AI Longitudinal Comparison:</strong> {evolution_assessment.observations?.join(' ')}
+                    </p>
                     <ul style={{ margin: '0 0 8px 16px', padding: '0', fontSize: '13px' }}>
                       <li><strong>Size:</strong> {evolution_assessment.changes?.size}</li>
                       <li><strong>Shape/Border:</strong> {evolution_assessment.changes?.shape}</li>
@@ -560,17 +628,182 @@ export default function Results({ analysisResult, onNavigate }) {
                       <li><strong>Structure:</strong> {evolution_assessment.changes?.structure}</li>
                     </ul>
                     {evolution_assessment.limitations && evolution_assessment.limitations.length > 0 && (
-                      <p style={{ margin: '0', fontSize: '12px', color: 'var(--text-muted)' }}>
+                      <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: 'var(--text-muted)' }}>
                         <em>Note: {evolution_assessment.limitations[0]}</em>
                       </p>
                     )}
                   </div>
                 ) : (
-                  <p>
+                  <p style={{ marginTop: '8px', marginBottom: '12px' }}>
                     {_customContext?.notes
                       ? `Reported observation: "${_customContext.notes}". Continued tracking of any changes in shape, size, elevation, or sensation is recommended.`
                       : 'Documenting this skin check establishes a baseline. Note any future changes in size, contour, elevation, or symptoms like itching.'}
                   </p>
+                )}
+
+                {/* Timeline of Patient Visits */}
+                {currentResult?.patient_id && (
+                  <div style={{ marginTop: '12px', borderTop: '1px solid var(--border)', paddingTop: '14px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
+                      <i className="fas fa-timeline" style={{ color: 'var(--primary)', fontSize: '13px' }} aria-hidden="true"></i>
+                      <strong style={{ fontSize: '13px', color: 'var(--text-primary)' }}>
+                        Visit Timeline — Patient {currentResult.patient_id}
+                        {currentResult.patient_name && ` (${currentResult.patient_name})`}
+                      </strong>
+                      {timelineLoading && (
+                        <i className="fas fa-spinner fa-spin" style={{ fontSize: '12px', color: 'var(--text-muted)' }} aria-label="Loading timeline"></i>
+                      )}
+                    </div>
+
+                    {!timelineLoading && patientTimeline.length === 0 && (
+                      <p style={{ fontSize: '13px', color: 'var(--text-muted)', fontStyle: 'italic', margin: 0 }}>
+                        <i className="fas fa-info-circle" style={{ marginRight: 5 }}></i>
+                        No prior visits found. This scan establishes the baseline for future evolution tracking.
+                      </p>
+                    )}
+
+                    {!timelineLoading && patientTimeline.length > 0 && (
+                      <div style={{ position: 'relative' }}>
+                        {/* Vertical connector line */}
+                        {patientTimeline.length > 1 && (
+                          <div style={{
+                            position: 'absolute',
+                            left: '15px',
+                            top: '28px',
+                            bottom: '28px',
+                            width: '2px',
+                            background: 'var(--border)',
+                            zIndex: 0,
+                          }} aria-hidden="true" />
+                        )}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          {patientTimeline.map((visit, idx) => {
+                            const isCurrentVisit = visit.analysis_id === analysis_id;
+                            const isMel = String(visit.prediction || '').toLowerCase().includes('melanoma')
+                              && !String(visit.prediction || '').toLowerCase().includes('non');
+                            const visitDate = visit.timestamp
+                              ? new Date(visit.timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+                              : `Visit ${idx + 1}`;
+                            const visitConfidence = visit.confidence ? Math.round(visit.confidence) : null;
+                            const dotColor = isCurrentVisit ? 'var(--primary)' : isMel ? 'var(--danger,#ef4444)' : 'var(--accent-green,#10b981)';
+                            return (
+                              <div
+                                key={visit.analysis_id || idx}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'flex-start',
+                                  gap: '12px',
+                                  position: 'relative',
+                                  zIndex: 1,
+                                }}
+                              >
+                                {/* Timeline dot */}
+                                <div style={{
+                                  width: '30px',
+                                  height: '30px',
+                                  borderRadius: '50%',
+                                  background: isCurrentVisit ? 'var(--primary)' : 'var(--bg-card)',
+                                  border: `2px solid ${dotColor}`,
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  flexShrink: 0,
+                                  boxShadow: isCurrentVisit ? '0 0 0 3px var(--primary-bg)' : 'none',
+                                }}>
+                                  <span style={{ fontSize: '11px', fontWeight: 700, color: isCurrentVisit ? '#fff' : dotColor }}>
+                                    {idx + 1}
+                                  </span>
+                                </div>
+
+                                {/* Visit card */}
+                                <div style={{
+                                  flex: 1,
+                                  padding: '10px 12px',
+                                  borderRadius: '8px',
+                                  border: isCurrentVisit ? '1px solid var(--primary)' : '1px solid var(--border)',
+                                  background: isCurrentVisit ? 'var(--primary-bg,rgba(99,102,241,0.06))' : 'var(--bg-card)',
+                                  boxShadow: isCurrentVisit ? '0 1px 4px rgba(99,102,241,0.12)' : '0 1px 3px rgba(0,0,0,0.04)',
+                                }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                      <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                                        {isCurrentVisit ? '📍 Current Visit' : `Visit ${idx + 1}`}
+                                      </span>
+                                      <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                                        <i className="fas fa-calendar-alt" style={{ marginRight: 4 }}></i>
+                                        {visitDate}
+                                      </span>
+                                    </div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                      <span style={{
+                                        fontSize: '11px',
+                                        fontWeight: 600,
+                                        padding: '2px 8px',
+                                        borderRadius: '8px',
+                                        background: isMel ? 'rgba(239,68,68,0.10)' : 'rgba(34,197,94,0.10)',
+                                        color: isMel ? 'var(--danger,#ef4444)' : 'var(--accent-green,#10b981)',
+                                        border: `1px solid ${isMel ? 'rgba(239,68,68,0.3)' : 'rgba(34,197,94,0.3)'}`,
+                                      }}>
+                                        {visit.prediction || 'Assessed'}
+                                      </span>
+                                      {visitConfidence !== null && (
+                                        <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                                          {visitConfidence}% conf.
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {/* Evolution change indicators (if not baseline) */}
+                                  {idx > 0 && isCurrentVisit && evolution_assessment?.changes && (
+                                    <div style={{ marginTop: '8px', display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                                      {[
+                                        { key: 'size', label: 'Size', icon: 'fa-expand-alt' },
+                                        { key: 'shape', label: 'Shape', icon: 'fa-shapes' },
+                                        { key: 'color', label: 'Color', icon: 'fa-palette' },
+                                        { key: 'structure', label: 'Structure', icon: 'fa-layer-group' },
+                                      ].map(({ key, label, icon }) => {
+                                        const val = evolution_assessment.changes[key];
+                                        if (!val) return null;
+                                        const isChanged = /changed|increased|decreased|evolved|progressed|irregular/i.test(val);
+                                        return (
+                                          <span
+                                            key={key}
+                                            title={`${label}: ${val}`}
+                                            style={{
+                                              fontSize: '11px',
+                                              padding: '2px 8px',
+                                              borderRadius: '8px',
+                                              background: isChanged ? 'rgba(245,158,11,0.10)' : 'rgba(34,197,94,0.08)',
+                                              color: isChanged ? '#d97706' : 'var(--accent-green,#10b981)',
+                                              border: `1px solid ${isChanged ? 'rgba(245,158,11,0.3)' : 'rgba(34,197,94,0.3)'}`,
+                                              display: 'flex',
+                                              alignItems: 'center',
+                                              gap: '4px',
+                                            }}
+                                          >
+                                            <i className={`fas ${icon}`} style={{ fontSize: '10px' }}></i>
+                                            {label}: {val.length > 30 ? `${val.substring(0, 28)}…` : val}
+                                          </span>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {patientTimeline.length === 1 && (
+                          <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '10px', fontStyle: 'italic' }}>
+                            <i className="fas fa-lightbulb" style={{ marginRight: 5 }}></i>
+                            This is the first recorded visit. Future visits will appear here for longitudinal evolution tracking.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

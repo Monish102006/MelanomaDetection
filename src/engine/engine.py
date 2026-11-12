@@ -1,4 +1,4 @@
-﻿"""
+"""
 Core Diagnosis Engine
 ======================
 
@@ -134,6 +134,7 @@ class CoreDiagnosisEngine:
         scale_method: str = "auto",
         scale_reference_mm: float | None = None,
         scale_reference_key: str | None = None,
+        doctor_diameter_mm: float | None = None,
     ) -> DiagnosisResult:
         """
         Run full diagnosis on a single dermoscopic image.
@@ -382,23 +383,38 @@ class CoreDiagnosisEngine:
 
         # Update diameter feature and interpretation
         d_px = measurements["lesion"].get("diameter_px", 0.0)
-        if scale_cal.calibration_valid and measurements["lesion"].get("diameter_mm") is not None and measurements["lesion"]["diameter_mm"] > 0:
-            d_mm = float(measurements["lesion"]["diameter_mm"])
+        doc_d = float(doctor_diameter_mm) if doctor_diameter_mm is not None and doctor_diameter_mm > 0 else None
+        calibrated_d = (
+            float(measurements["lesion"]["diameter_mm"])
+            if (scale_cal.calibration_valid and measurements["lesion"].get("diameter_mm") is not None and measurements["lesion"]["diameter_mm"] > 0)
+            else None
+        )
+        d_mm = doc_d if doc_d is not None else calibrated_d
+        if d_mm is not None:
+            measurements["lesion"]["diameter_mm"] = round(d_mm, 2)
+            measurements["lesion"]["diameter_source"] = "doctor" if doc_d is not None else "scale_calibration"
             norm_score = float(min(1.0, max(0.0, (d_mm - 3.0) / 7.0)))
             clinical_features["diameter"] = FeatureScore(
                 name="diameter",
                 score_numeric=round(norm_score, 3),
                 score_label=f"{d_mm:.1f} mm",
-                details={"diameter_mm": round(d_mm, 2), "diameter_px": round(d_px, 1), "unit": "mm", "calibrated": True},
+                details={
+                    "diameter_mm": round(d_mm, 2),
+                    "diameter_px": round(d_px, 1),
+                    "unit": "mm",
+                    "calibrated": True,
+                    "source": "doctor" if doc_d is not None else "scale_calibration",
+                },
             )
+            prefix = "Clinician-measured" if doc_d is not None else "Estimated"
             if d_mm >= 6.0:
                 clinical_interpretations["diameter"] = (
-                    f"Estimated diameter {d_mm:.1f} mm exceeds the 6 mm ABCDE "
+                    f"{prefix} diameter {d_mm:.1f} mm exceeds the 6 mm ABCDE "
                     f"D-criterion threshold. Professional evaluation is recommended."
                 )
             else:
                 clinical_interpretations["diameter"] = (
-                    f"Estimated diameter {d_mm:.1f} mm is below the 6 mm threshold "
+                    f"{prefix} diameter {d_mm:.1f} mm is below the 6 mm threshold "
                     f"for the D-criterion. Continue monitoring for changes."
                 )
         else:

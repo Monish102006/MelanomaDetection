@@ -1,17 +1,23 @@
-﻿"""FastAPI transport layer for the melanoma analysis workflow."""
+"""FastAPI transport layer for the melanoma analysis workflow."""
 
 import io
 import json
 import logging
+import math
 import os
+
+os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+
 import re
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Optional, Any
 
 import numpy as np
+from pymongo.errors import PyMongoError
+from pymongo import UpdateOne
 
 
 import yaml
@@ -22,16 +28,10 @@ from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from PIL import Image, UnidentifiedImageError
+from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-env_path = PROJECT_ROOT / ".env"
-if env_path.exists():
-    with open(env_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                key, val = line.split("=", 1)
-                os.environ[key.strip()] = val.strip()
+load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 from bson import ObjectId
 from .auth import router as auth_router, get_current_user, PRIVILEGED_ROLES
@@ -43,6 +43,7 @@ from .schemas import (
     PipelineInfoOut, MetadataInfoOut, MedicalEvidenceOut,
     ExplanationOut, ReportOut, PreprocessResponse, ScaleCalibrationOut,
     EvolutionOut, EvolutionChangesOut, EvolutionComparisonOut,
+    UploadedImageOut,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,15 +74,21 @@ app = FastAPI(
 @app.on_event("startup")
 async def startup_event():
     import asyncio
+    from . import db as _db_mod
 
     async def _db_setup():
         from .auth import seed_admin
         await seed_admin()
 
-        # â”€â”€ Per-user data isolation setup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-        from .db import get_db as _get_db
-        _startup_db = _get_db()
+        # Per-user data isolation setup
+        _startup_db = _db_mod.get_db()
         if _startup_db is not None:
+            await _startup_db["uploads"].create_index(
+                [("user_id", 1), ("upload_id", 1)], unique=True, name="owned_upload",
+            )
+            await _startup_db["uploads"].create_index(
+                [("user_id", 1), ("analysis_id", 1)], name="assessment_uploads",
+            )
             # Create compound index for efficient per-user history queries
             try:
                 await _startup_db["analyses"].create_index(
@@ -105,7 +112,6 @@ async def startup_event():
                     )
             except Exception as _leg_err:
                 logger.warning(f"Could not tag legacy analyses: {_leg_err}")
-        # â”€â”€ End per-user data isolation setup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     # ── Warm-up: pre-load AI models at startup to eliminate first-request delay ──
     def _warm_up_models():
@@ -121,20 +127,63 @@ async def startup_event():
         else:
             logger.info("startup_event: model checkpoints not found — skipping warm-up.")
 
-    # Run model loading in a thread so it doesn't block the async event loop
+    # Run model loading on a daemon thread so WatchFiles reload and shutdown never hang,
+    # while exposing an awaitable asyncio.Future at app.state.model_warmup.
     loop = asyncio.get_running_loop()
-    app.state.model_warmup = loop.run_in_executor(None, _warm_up_models)
+    warmup_future = loop.create_future()
+    app.state.model_warmup = warmup_future
 
+    def _run_warmup_thread():
+        try:
+            _warm_up_models()
+        finally:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(
+                        lambda: warmup_future.set_result(None) if not warmup_future.done() else None
+                    )
+            except RuntimeError:
+                pass
+
+    threading.Thread(
+        target=_run_warmup_thread,
+        name="model-warmup",
+        daemon=True,
+    ).start()
+
+    # Probe MongoDB once before running index creation or seeding.
+    db_connected = False
     try:
-        await asyncio.wait_for(_db_setup(), timeout=10.0)
-    except asyncio.TimeoutError:
+        if get_db is _db_mod.get_db or get_db() is not None:
+            db_connected = await ping_db(timeout_seconds=12.0, force=True)
+    except Exception as _ping_err:
+        logger.warning(f"startup_event: MongoDB connectivity probe failed: {_ping_err}")
+
+    if db_connected:
+        try:
+            await asyncio.wait_for(_db_setup(), timeout=10.0)
+        except asyncio.TimeoutError:
+            mark_db_unavailable(TimeoutError("MongoDB startup setup timed out after 10 s"))
+            logger.warning(
+                "startup_event: MongoDB setup timed out after 10 s "
+                "(DNS or network unreachable). The API will start without DB; "
+                "DB-backed features will be unavailable until connectivity is restored."
+            )
+        except PyMongoError as _mongo_err:
+            mark_db_unavailable(_mongo_err)
+            logger.warning(f"startup_event: MongoDB unreachable during setup: {_mongo_err}")
+        except Exception as _startup_err:
+            logger.warning(f"startup_event: non-fatal error during DB setup: {_startup_err}")
+    else:
         logger.warning(
-            "startup_event: MongoDB setup timed out after 10 s "
-            "(DNS or network unreachable). The API will start without DB; "
-            "DB-backed features will be unavailable until connectivity is restored."
+            "startup_event: MongoDB is unreachable or unconfigured — starting without DB; "
+            "analyses use in-memory fallback and DB-only auth/admin routes return 503 until connectivity returns."
         )
-    except Exception as _startup_err:
-        logger.warning(f"startup_event: non-fatal error during DB setup: {_startup_err}")
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    close_db()
 cors_origins = [origin.strip() for origin in os.getenv(
     "CORS_ORIGINS",
     "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173",
@@ -154,7 +203,7 @@ app.mount("/static/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uplo
 analyses_store: Dict[str, AnalysisResponse] = {}
 _supervisor_instance = None
 _supervisor_init_lock = threading.Lock()
-from .db import get_db, ping_db
+from .db import get_db, ping_db, mark_db_unavailable, close_db, get_db_diagnostics
 
 
 def _config() -> dict:
@@ -514,6 +563,12 @@ def _workflow_to_response(state, original_image_url: Optional[str]) -> AnalysisR
                 limitations=ev_dict.get("limitations", []),
             )
 
+    raw_doc_d = state.clinical_context.get("doctor_diameter_mm") if isinstance(state.clinical_context, dict) else None
+    try:
+        doc_d_val = float(raw_doc_d) if raw_doc_d is not None and float(raw_doc_d) > 0 else None
+    except (TypeError, ValueError):
+        doc_d_val = None
+
     return AnalysisResponse(
         analysis_id=state.analysis_id,
         status=state.overall_status,
@@ -524,6 +579,7 @@ def _workflow_to_response(state, original_image_url: Optional[str]) -> AnalysisR
         report=report,
         evolution_assessment=evolution_assessment,
         original_image_url=original_image_url,
+        doctor_diameter_mm=doc_d_val,
         flags=state.flags,
         error_code=state.error_code,
         message=state.user_message,
@@ -542,6 +598,18 @@ async def request_validation_handler(request: Request, exc: RequestValidationErr
     })
 
 
+@app.exception_handler(PyMongoError)
+async def pymongo_exception_handler(request: Request, exc: PyMongoError):
+    mark_db_unavailable(exc)
+    logger.warning("MongoDB error handled cleanly for %s: %s", request.url.path, exc)
+    msg = "Database service is temporarily unavailable. Please verify connectivity and try again."
+    return JSONResponse(status_code=503, content={
+        "detail": msg,
+        "error_code": "database_unavailable",
+        "message": msg,
+    })
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     logger.exception("Unhandled API error for %s", request.url.path)
@@ -556,15 +624,117 @@ def root():
     return {"message": "Melanoma Supervisor API", "version": "2.0.0"}
 
 
+def _extract_record_timestamp(record: Any) -> datetime:
+    """Extract a datetime timestamp consistently from a Mongo dict or AnalysisResponse."""
+    is_dict = isinstance(record, dict)
+    diag = record.get("diagnosis") if is_dict else getattr(record, "diagnosis", None)
+    diag_meta = (diag.get("metadata") if isinstance(diag, dict) else getattr(diag, "metadata", None)) if diag else None
+
+    raw_ts = record.get("primary_timestamp") if is_dict else getattr(record, "primary_timestamp", None)
+    if not raw_ts:
+        raw_ts = diag_meta.get("timestamp") if isinstance(diag_meta, dict) else getattr(diag_meta, "timestamp", None)
+    if not raw_ts and is_dict and isinstance(record.get("execution_trace"), list) and record["execution_trace"]:
+        first_trace = record["execution_trace"][0]
+        if isinstance(first_trace, dict):
+            raw_ts = first_trace.get("timestamp")
+    if not raw_ts and is_dict:
+        raw_ts = record.get("created_at")
+
+    if isinstance(raw_ts, datetime):
+        return raw_ts if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=timezone.utc)
+    if isinstance(raw_ts, str):
+        cleaned = raw_ts.strip()
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(cleaned)
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            pass
+    if is_dict and "_id" in record and hasattr(record["_id"], "generation_time"):
+        return record["_id"].generation_time
+    return datetime.now(timezone.utc)
+
+
+def _record_to_analysis_list_item(record: Any) -> AnalysisListItem:
+    """Convert either a MongoDB document or an AnalysisResponse into AnalysisListItem."""
+    is_dict = isinstance(record, dict)
+    diag = record.get("diagnosis") if is_dict else getattr(record, "diagnosis", None)
+    diag_meta = (diag.get("metadata") if isinstance(diag, dict) else getattr(diag, "metadata", None)) if diag else None
+    diag_info = (diag.get("diagnosis") if isinstance(diag, dict) else getattr(diag, "diagnosis", None)) if diag else None
+
+    analysis_id = record["analysis_id"] if is_dict else record.analysis_id
+    status = str((record.get("status") if is_dict else getattr(record, "status", None)) or "completed")
+    orig_url = (record.get("original_image_url") if is_dict else getattr(record, "original_image_url", None)) or ""
+    image_id = diag_meta.get("image_id") if isinstance(diag_meta, dict) else getattr(diag_meta, "image_id", None)
+    image_name = image_id or (Path(orig_url).name if orig_url else None) or analysis_id
+
+    raw_pred = diag_info.get("prediction") if isinstance(diag_info, dict) else getattr(diag_info, "prediction", None)
+    if raw_pred:
+        prediction = str(raw_pred)
+    elif status in ("failed", "error"):
+        prediction = "Analysis Failed"
+    elif status == "image_quality_insufficient":
+        prediction = "Quality Insufficient"
+    elif status == "segmentation_failed":
+        prediction = "Segmentation Failed"
+    else:
+        prediction = status.replace("_", " ").title() if status else "Unknown"
+
+    raw_conf = (diag_info.get("confidence", 0.0) if isinstance(diag_info, dict) else getattr(diag_info, "confidence", 0.0)) if diag_info else 0.0
+    try:
+        confidence = float(raw_conf) if raw_conf is not None else 0.0
+    except (ValueError, TypeError):
+        confidence = 0.0
+
+    return AnalysisListItem(
+        analysis_id=analysis_id,
+        image_name=image_name,
+        prediction=prediction,
+        confidence=confidence,
+        timestamp=_extract_record_timestamp(record),
+        status=status,
+        upload_count=max(1, len(record.get("uploaded_images") or [])) if is_dict else max(1, len(getattr(record, "uploaded_images", []) or [])),
+        patient_id=record.get("patient_id") if is_dict else getattr(record, "patient_id", None),
+        patient_name=record.get("patient_name") if is_dict else getattr(record, "patient_name", None),
+    )
+
+
+def _iter_in_memory_records(
+    user_id: str,
+    patient_id: Optional[str] = None,
+    exclude_statuses: tuple[str, ...] = (),
+) -> list[AnalysisResponse]:
+    """Return owned records from in-memory store, optionally filtered by patient ID and status."""
+    clean_pid = patient_id.strip().lower() if patient_id else None
+    matches: list[AnalysisResponse] = []
+    for analysis in analyses_store.values():
+        if getattr(analysis, "user_id", None) != user_id:
+            continue
+        status = getattr(analysis, "status", "completed") or "completed"
+        if exclude_statuses and status in exclude_statuses:
+            continue
+        if clean_pid is not None:
+            rec_pid = (getattr(analysis, "patient_id", None) or "").strip().lower()
+            if rec_pid != clean_pid:
+                continue
+        matches.append(analysis)
+    matches.sort(key=_extract_record_timestamp)
+    return matches
+
+
 @app.get("/health")
 @app.get("/api/health")
 async def health():
     db = get_db()
-    mongo_status = await ping_db() if db is not None else False
+    mongo_status = await ping_db(timeout_seconds=5.0) if db is not None else False
     count = len(analyses_store)
-    if mongo_status:
+    if mongo_status and db is not None:
         try:
             count = await db["analyses"].count_documents({})
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            mongo_status = False
         except Exception:
             pass
     return {
@@ -575,6 +745,7 @@ async def health():
         ),
         "model_checkpoints_available": _models_available(),
         "mongodb_connected": mongo_status,
+        "mongodb_diagnostics": get_db_diagnostics(),
         "analyses_count": count,
     }
 
@@ -590,127 +761,17 @@ async def list_analyses(current_user: dict = Depends(get_current_user)):
             cursor = db["analyses"].find(query).sort("_id", -1)
             async for doc in cursor:
                 try:
-                    diagnosis = doc.get("diagnosis") or {}
-                    if not isinstance(diagnosis, dict):
-                        diagnosis = {}
-
-                    diag_meta = diagnosis.get("metadata") or {}
-                    if not isinstance(diag_meta, dict):
-                        diag_meta = {}
-
-                    diag_info = diagnosis.get("diagnosis") or {}
-                    if not isinstance(diag_info, dict):
-                        diag_info = {}
-
-                    status = str(doc.get("status") or "completed")
-
-                    orig_url = doc.get("original_image_url") or ""
-                    image_name = (
-                        diag_meta.get("image_id")
-                        or (Path(orig_url).name if orig_url else None)
-                        or doc.get("analysis_id", "Unknown")
-                    )
-
-                    if diag_info.get("prediction"):
-                        prediction = str(diag_info["prediction"])
-                    elif status in ("failed", "error"):
-                        prediction = "Analysis Failed"
-                    elif status == "image_quality_insufficient":
-                        prediction = "Quality Insufficient"
-                    elif status == "segmentation_failed":
-                        prediction = "Segmentation Failed"
-                    else:
-                        prediction = status.replace("_", " ").title() if status else "Unknown"
-
-                    raw_conf = diag_info.get("confidence", 0.0)
-                    try:
-                        confidence = float(raw_conf) if raw_conf is not None else 0.0
-                    except (ValueError, TypeError):
-                        confidence = 0.0
-
-                    raw_ts = diag_meta.get("timestamp")
-                    if not raw_ts and doc.get("execution_trace"):
-                        traces = doc.get("execution_trace")
-                        if isinstance(traces, list) and traces and isinstance(traces[0], dict):
-                            raw_ts = traces[0].get("timestamp")
-
-                    ts = None
-                    if isinstance(raw_ts, str):
-                        try:
-                            ts = datetime.fromisoformat(raw_ts)
-                        except Exception:
-                            pass
-                    elif isinstance(raw_ts, datetime):
-                        ts = raw_ts
-
-                    if ts is None:
-                        if "_id" in doc and hasattr(doc["_id"], "generation_time"):
-                            ts = doc["_id"].generation_time
-                        else:
-                            ts = datetime.now(timezone.utc)
-
-                    items.append(AnalysisListItem(
-                        analysis_id=doc["analysis_id"],
-                        image_name=image_name,
-                        prediction=prediction,
-                        confidence=confidence,
-                        timestamp=ts,
-                        status=status,
-                        patient_id=doc.get("patient_id"),
-                        patient_name=doc.get("patient_name"),
-                    ))
+                    items.append(_record_to_analysis_list_item(doc))
                 except Exception as e:
                     logger.warning(f"Skipping document {doc.get('analysis_id')} due to parse error: {e}")
             return items
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            logger.warning(f"MongoDB unreachable in list_analyses, falling back to in-memory store: {e}")
         except Exception as e:
             logger.error(f"MongoDB error in list_analyses: {e}")
-            # Fall back to in-memory store
 
-    for analysis in analyses_store.values():
-        if getattr(analysis, "user_id", None) == user_id:
-            diag = analysis.diagnosis
-            diag_meta = getattr(diag, "metadata", None) if diag else None
-            diag_info = getattr(diag, "diagnosis", None) if diag else None
-            status = getattr(analysis, "status", "completed") or "completed"
-
-            orig_url = getattr(analysis, "original_image_url", "") or ""
-            image_name = (
-                (getattr(diag_meta, "image_id", None) if diag_meta else None)
-                or (Path(orig_url).name if orig_url else None)
-                or analysis.analysis_id
-            )
-
-            if diag_info and getattr(diag_info, "prediction", None):
-                prediction = str(diag_info.prediction)
-            elif status in ("failed", "error"):
-                prediction = "Analysis Failed"
-            elif status == "image_quality_insufficient":
-                prediction = "Quality Insufficient"
-            elif status == "segmentation_failed":
-                prediction = "Segmentation Failed"
-            else:
-                prediction = status.replace("_", " ").title() if status else "Unknown"
-
-            raw_conf = getattr(diag_info, "confidence", 0.0) if diag_info else 0.0
-            try:
-                confidence = float(raw_conf) if raw_conf is not None else 0.0
-            except (ValueError, TypeError):
-                confidence = 0.0
-
-            ts = getattr(diag_meta, "timestamp", None) if diag_meta else None
-            if not ts:
-                ts = datetime.now(timezone.utc)
-
-            items.append(AnalysisListItem(
-                analysis_id=analysis.analysis_id,
-                image_name=image_name,
-                prediction=prediction,
-                confidence=confidence,
-                timestamp=ts,
-                status=status,
-                patient_id=getattr(analysis, "patient_id", None),
-                patient_name=getattr(analysis, "patient_name", None),
-            ))
+    items = [_record_to_analysis_list_item(rec) for rec in _iter_in_memory_records(user_id)]
     return sorted(items, key=lambda item: item.timestamp, reverse=True)
 
 
@@ -749,6 +810,8 @@ async def get_analysis(
                             PhaseStatus(phase=4, name="Report Generation", status="pending"),
                         ],
                         original_image_url=doc.get("original_image_url"),
+                        primary_timestamp=doc.get("primary_timestamp"),
+                        uploaded_images=doc.get("uploaded_images") or [],
                         patient_id=doc.get("patient_id"),
                         patient_name=doc.get("patient_name"),
                         flags=doc.get("flags") or [],
@@ -770,6 +833,9 @@ async def get_analysis(
                 return AnalysisResponse(**doc)
         except HTTPException:
             raise
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            logger.warning(f"MongoDB unreachable in get_analysis, checking in-memory store: {e}")
         except Exception as e:
             logger.error(f"MongoDB error in get_analysis: {e}")
 
@@ -805,6 +871,9 @@ async def get_analysis_pdf(
     if db is not None:
         try:
             doc = await db["analyses"].find_one({"analysis_id": analysis_id})
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            logger.warning(f"MongoDB unreachable in get_analysis_pdf, checking in-memory store: {e}")
         except Exception as e:
             logger.error(f"MongoDB error in get_analysis_pdf: {e}")
 
@@ -922,47 +991,118 @@ async def preprocess_image(file: UploadFile = File(...)):
     )
 
 
+_PATIENT_HISTORY_EXCLUDED_STATUSES = (
+    "failed", "error", "image_quality_insufficient", "segmentation_failed", "running", "pending"
+)
+
+
+def _record_to_history_entry(record: Any, clean_id: str) -> tuple[dict, list[str]]:
+    """Build a normalized patient history visit entry and locate its on-disk image files."""
+    is_dict = isinstance(record, dict)
+    hist_aid = record.get("analysis_id") if is_dict else getattr(record, "analysis_id", None)
+    raw_diag = record.get("diagnosis") if is_dict else getattr(record, "diagnosis", None)
+    diag = (
+        raw_diag
+        if isinstance(raw_diag, dict)
+        else (raw_diag.model_dump(mode="json") if hasattr(raw_diag, "model_dump") else {})
+    )
+    cc = (
+        (record.get("clinical_context") or {})
+        if is_dict
+        else (getattr(record, "_clinical_context", None) or {})
+    )
+    doc_d = record.get("doctor_diameter_mm") if is_dict else getattr(record, "doctor_diameter_mm", None)
+    if doc_d is None and isinstance(cc, dict):
+        doc_d = cc.get("doctor_diameter_mm")
+
+    lesion_meas = (diag.get("measurements") or {}).get("lesion", {}) if isinstance(diag, dict) else {}
+    diag_info = diag.get("diagnosis") or {} if isinstance(diag, dict) else {}
+    ev_assess = record.get("evolution_assessment") if is_dict else getattr(record, "evolution_assessment", None)
+    if ev_assess is not None and hasattr(ev_assess, "model_dump"):
+        ev_assess = ev_assess.model_dump(mode="json")
+
+    valid_aid = isinstance(hist_aid, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]+", hist_aid))
+    found_paths: list[str] = []
+    main_image_path: Optional[str] = None
+    if valid_aid:
+        cand_paths = sorted(UPLOADS_DIR.glob(f"{hist_aid}_hist_*.png"))
+        main_file = UPLOADS_DIR / f"{hist_aid}.png"
+        if main_file.is_file():
+            main_image_path = str(main_file)
+        cand_paths.append(main_file)
+        found_paths = [str(p) for p in cand_paths if p.is_file()]
+
+    entry = {
+        "analysis_id": hist_aid,
+        "patient_id": clean_id,
+        "timestamp": _extract_record_timestamp(record).isoformat(),
+        "image_path": main_image_path,
+        "doctor_diameter_mm": doc_d,
+        "diameter_mm": lesion_meas.get("diameter_mm") if isinstance(lesion_meas, dict) else None,
+        "prediction": diag_info.get("prediction") if isinstance(diag_info, dict) else None,
+        "diagnosis": diag,
+        "evolution_assessment": ev_assess,
+        "clinical_context": cc,
+    }
+    stored_images = record.get("uploaded_images") if is_dict else getattr(record, "uploaded_images", [])
+    metadata_by_name = {
+        Path(image["image_url"]).name: image
+        for raw in (stored_images or [])
+        if isinstance(image := (raw.model_dump(mode="json") if hasattr(raw, "model_dump") else raw), dict)
+        and image.get("image_url")
+    }
+    entry["images"] = []
+    for path in found_paths:
+        metadata = metadata_by_name.get(Path(path).name, {})
+        is_primary = path == main_image_path
+        timestamp = metadata.get("timestamp") if metadata else (entry["timestamp"] if is_primary else None)
+        entry["images"].append({
+            **metadata,
+            "image_path": path,
+            "image_url": f"/static/uploads/{Path(path).name}",
+            "image_name": metadata.get("image_name") or Path(path).name,
+            "analysis_id": hist_aid,
+            "source": "patient_history",
+            "role": metadata.get("role") or ("primary" if is_primary else "additional"),
+            "timestamp": timestamp,
+            "timeline_status": metadata.get("timeline_status") or ("recorded" if timestamp else "skipped"),
+        })
+    return entry, found_paths
+
+
 async def _load_patient_history(user_id: str, patient_id: str) -> tuple[list[str], list[dict]]:
     """Load every usable visit and image owned by this user for this exact patient."""
     clean_id = patient_id.strip()
     if not user_id or not clean_id:
         return [], []
-    db = get_db()
-    if db is None:
-        raise HTTPException(status_code=503, detail={
-            "error_code": "patient_history_unavailable",
-            "message": "Patient history could not be loaded. Please try again later.",
-        })
 
     image_paths: list[str] = []
     history: list[dict] = []
-    try:
-        cursor = db["analyses"].find({
-            "user_id": _user_id_filter(user_id),
-            "patient_id": {"$regex": f"^{re.escape(clean_id)}$", "$options": "i"},
-            "status": {"$nin": ["failed", "error", "image_quality_insufficient", "segmentation_failed", "running", "pending"]},
-        }).sort("_id", 1)
-        async for doc in cursor:
-            history.append({
-                "analysis_id": doc.get("analysis_id"),
-                "patient_id": clean_id,
-                "diagnosis": doc.get("diagnosis"),
-                "evolution_assessment": doc.get("evolution_assessment"),
-                "clinical_context": doc.get("clinical_context") or {},
-            })
-            hist_aid = doc.get("analysis_id")
-            if not isinstance(hist_aid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", hist_aid):
-                continue
-            # Earlier images uploaded with a visit are also part of this patient's history.
-            paths = sorted(UPLOADS_DIR.glob(f"{hist_aid}_hist_*.png"))
-            paths.append(UPLOADS_DIR / f"{hist_aid}.png")
-            image_paths.extend(str(path) for path in paths if path.is_file())
-    except Exception:
-        logger.exception("Could not load complete patient history")
-        raise HTTPException(status_code=503, detail={
-            "error_code": "patient_history_unavailable",
-            "message": "Patient history could not be loaded. Please try again later.",
-        })
+    db = get_db()
+    if db is not None:
+        try:
+            cursor = db["analyses"].find({
+                "user_id": _user_id_filter(user_id),
+                "patient_id": {"$regex": f"^{re.escape(clean_id)}$", "$options": "i"},
+                "status": {"$nin": list(_PATIENT_HISTORY_EXCLUDED_STATUSES)},
+            }).sort("_id", 1)
+            async for doc in cursor:
+                entry, paths = _record_to_history_entry(doc, clean_id)
+                history.append(entry)
+                image_paths.extend(paths)
+            return list(dict.fromkeys(image_paths)), history
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            logger.warning(f"MongoDB unreachable loading patient history, using in-memory fallback: {e}")
+        except Exception as e:
+            logger.warning(f"MongoDB error loading patient history, using in-memory fallback: {e}")
+
+    for rec in _iter_in_memory_records(
+        user_id, patient_id=clean_id, exclude_statuses=_PATIENT_HISTORY_EXCLUDED_STATUSES
+    ):
+        entry, paths = _record_to_history_entry(rec, clean_id)
+        history.append(entry)
+        image_paths.extend(paths)
     return list(dict.fromkeys(image_paths)), history
 
 
@@ -973,16 +1113,21 @@ async def _save_analysis(
     patient_name: Optional[str] = None,
     clinical_context: Optional[dict] = None,
 ):
+    if user_id:
+        setattr(analysis, "user_id", user_id)
+    cleaned_cc = {
+        key: value for key, value in (clinical_context or {}).items()
+        if key not in {"history", "patient_history", "patient_id", "historical_timestamps", "current_timestamp", "image_timestamps", "image_sources"}
+    }
+    setattr(analysis, "_clinical_context", cleaned_cc)
     analyses_store[analysis.analysis_id] = analysis
+
     db = get_db()
     if db is not None:
         try:
             doc = analysis.model_dump(mode='json')
             # Persist this visit's observations without recursively copying prior visits.
-            doc["clinical_context"] = {
-                key: value for key, value in (clinical_context or {}).items()
-                if key not in {"history", "patient_history", "patient_id"}
-            }
+            doc["clinical_context"] = cleaned_cc
             if user_id:
                 doc["user_id"] = user_id
             if patient_id:
@@ -994,8 +1139,86 @@ async def _save_analysis(
                 {"$set": doc},
                 upsert=True
             )
+            if analysis.uploaded_images:
+                await db["uploads"].bulk_write([
+                    UpdateOne(
+                        {"upload_id": image.upload_id, "user_id": user_id},
+                        {"$set": {
+                            **image.model_dump(mode="json"),
+                            "analysis_id": analysis.analysis_id,
+                            "user_id": user_id,
+                            "patient_id": patient_id or None,
+                            "record_type": "upload",
+                        }},
+                        upsert=True,
+                    )
+                    for image in analysis.uploaded_images
+                ], ordered=False)
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            logger.warning(f"MongoDB unreachable saving analysis {analysis.analysis_id}; kept in-memory: {e}")
         except Exception as e:
             logger.error(f"Failed to save analysis {analysis.analysis_id} to MongoDB: {e}")
+
+def _resolve_uploaded_timeline(entry: Any, reference_now: datetime) -> Optional[str]:
+    """Convert a per-image timeline entry (`date`, `months`, `years`, or `none`) to an ISO timestamp."""
+    if not entry:
+        return None
+    if isinstance(entry, str):
+        raw = entry.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.isoformat()
+        except ValueError:
+            return None
+    if not isinstance(entry, dict):
+        return None
+
+    mode = str(entry.get("mode") or "none").strip().lower()
+    raw_val = entry.get("value")
+    if mode in ("", "none", "skip"):
+        return None
+    if mode == "date":
+        if not raw_val:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(raw_val).strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.isoformat()
+        except ValueError:
+            return None
+    if mode in ("months", "years"):
+        try:
+            amount = float(raw_val)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(amount) or amount < 0 or amount > (100 if mode == "years" else 1200):
+            return None
+        days = amount * (365.25 if mode == "years" else 30.4375)
+        return (reference_now - timedelta(days=days)).isoformat()
+    return None
+
+
+def _validate_uploaded_timeline(entry: Any, reference_now: datetime, *, primary: bool = False) -> tuple[Optional[str], str]:
+    """Require an explicit date/age or skip for additional images."""
+    mode = str(entry.get("mode", "")).lower() if isinstance(entry, dict) else ""
+    if primary and (entry is None or mode in ("none", "now", "skip") or entry == {}):
+        return reference_now.isoformat(), "current"
+    if isinstance(entry, dict) and mode in ("none", "skip"):
+        return None, "skipped"
+    timestamp = _resolve_uploaded_timeline(entry, reference_now)
+    if timestamp is None or datetime.fromisoformat(timestamp) > reference_now:
+        raise HTTPException(status_code=422, detail={
+            "error_code": "image_timeline_required",
+            "message": "Enter a valid past date or age for each image, or explicitly skip the additional image's timeline.",
+        })
+    return timestamp, "entered"
+
 
 @app.post("/api/analyze", response_model=AnalysisResponse)
 async def analyze_image(
@@ -1005,9 +1228,12 @@ async def analyze_image(
     scale_reference_mm: Optional[float] = Form(None),
     scale_reference_key: Optional[str] = Form(None),
     clinical_context_json: Optional[str] = Form(None),
+    image_timelines_json: Optional[str] = Form(None),
     # Patient context â€” required for researcher/practitioner, ignored for regular users
     patient_id: Optional[str] = Form(None),
     patient_name: Optional[str] = Form(None),
+    # Doctor-measured diameter override for the D parameter (privileged users only)
+    doctor_diameter_mm: Optional[float] = Form(None),
     current_user: dict = Depends(get_current_user),
 ):
     """Run the canonical Supervisor Agent workflow for one image/case.
@@ -1056,14 +1282,48 @@ async def analyze_image(
     except (json.JSONDecodeError, ValueError):
         raise HTTPException(status_code=422, detail="clinical_context_json must be a JSON object")
     # Stored history is supplied by the server, never by client-selected analysis IDs.
-    for key in ("history", "patient_history", "patient_id"):
+    for key in ("history", "patient_history", "patient_id", "historical_timestamps", "current_timestamp", "image_timestamps", "image_sources"):
         clinical_context.pop(key, None)
 
+    try:
+        parsed_timelines = json.loads(image_timelines_json) if image_timelines_json else {}
+        if not isinstance(parsed_timelines, dict):
+            raise ValueError
+    except (json.JSONDecodeError, ValueError):
+        raise HTTPException(status_code=422, detail="image_timelines_json must be a JSON object")
+
+    timeline_now = datetime.now(timezone.utc)
+    current_timestamp, current_timeline_status = _validate_uploaded_timeline(
+        parsed_timelines.get("current"), timeline_now, primary=True,
+    )
+    raw_hist_timelines = parsed_timelines.get("historical", [])
+    if not isinstance(raw_hist_timelines, list) or len(raw_hist_timelines) != len(historical_files or []):
+        raise HTTPException(status_code=422, detail={
+            "error_code": "image_timeline_required",
+            "message": "Choose a timeline or explicitly skip it for every additional image.",
+        })
+    resolved_history_timelines = [
+        _validate_uploaded_timeline(entry, timeline_now) for entry in raw_hist_timelines
+    ]
     historical_image_paths, patient_history = [], []
     if patient_id:
         historical_image_paths, patient_history = await _load_patient_history(_caller_user_id, patient_id)
     clinical_context["history"] = clinical_context["patient_history"] = patient_history
     clinical_context["patient_id"] = patient_id
+    clinical_context["image_sources"] = {
+        image["image_path"]: image
+        for entry in patient_history
+        for image in entry.get("images", [])
+        if image.get("image_path")
+    }
+    clinical_context["image_timestamps"] = {
+        path: image.get("timestamp") for path, image in clinical_context["image_sources"].items()
+    }
+    clinical_context["current_timestamp"] = current_timestamp
+
+    # Attach doctor-entered diameter if provided (privileged users only)
+    if _is_privileged and doctor_diameter_mm is not None and doctor_diameter_mm > 0:
+        clinical_context["doctor_diameter_mm"] = doctor_diameter_mm
 
     analysis_id = str(uuid.uuid4())[:8]
     extension = Path(file.filename or "").suffix.lower()
@@ -1094,6 +1354,22 @@ async def analyze_image(
             "message": "The selected file is not a readable image. Please choose another image.",
         })
 
+    uploaded_images = [UploadedImageOut(
+        upload_id=analysis_id,
+        image_name=file.filename or file_path.name,
+        image_url=f"/static/uploads/{file_path.name}",
+        role="primary",
+        timestamp=current_timestamp,
+        timeline_status=current_timeline_status,
+        uploaded_at=timeline_now.isoformat(),
+    )]
+    clinical_context["image_sources"][str(file_path)] = {
+        **uploaded_images[0].model_dump(mode="json"),
+        "analysis_id": analysis_id,
+        "source": "current_upload",
+    }
+    clinical_context["image_timestamps"][str(file_path)] = current_timestamp
+
     # Process manually uploaded historical files
     uploaded_history_paths = []
     for idx, hfile in enumerate(historical_files or []):
@@ -1118,6 +1394,21 @@ async def analyze_image(
                 himg.save(hfile_path, format="PNG", optimize=True)
             historical_image_paths.append(str(hfile_path))
             uploaded_history_paths.append(hfile_path)
+            hist_ts, timeline_status = resolved_history_timelines[idx]
+            upload = UploadedImageOut(
+                upload_id=f"{analysis_id}_hist_{idx}",
+                image_name=hfile.filename,
+                image_url=f"/static/uploads/{hfile_path.name}",
+                role="additional",
+                timestamp=hist_ts,
+                timeline_status=timeline_status,
+                uploaded_at=timeline_now.isoformat(),
+            )
+            uploaded_images.append(upload)
+            clinical_context["image_timestamps"][str(hfile_path)] = hist_ts
+            clinical_context["image_sources"][str(hfile_path)] = {
+                **upload.model_dump(mode="json"), "analysis_id": analysis_id, "source": "additional_upload",
+            }
         except (HTTPException, UnidentifiedImageError, OSError, ValueError) as exc:
             for path in [file_path, hfile_path, *uploaded_history_paths]:
                 path.unlink(missing_ok=True)
@@ -1150,6 +1441,8 @@ async def analyze_image(
         status="running",
         phases=initial_phases,
         original_image_url=original_image_url,
+        primary_timestamp=current_timestamp,
+        uploaded_images=uploaded_images,
         patient_id=patient_id.strip() if patient_id else None,
         patient_name=(patient_name or "").strip() if patient_name else None,
     )
@@ -1170,6 +1463,8 @@ async def analyze_image(
                         "patient_name": (patient_name or "").strip(),
                         "status": "running",
                         "original_image_url": original_image_url,
+                        "primary_timestamp": current_timestamp,
+                        "uploaded_images": [image.model_dump(mode="json") for image in uploaded_images],
                         "created_at": datetime.now(timezone.utc).isoformat(),
                         "phases": [p.model_dump(mode="json") for p in initial_phases],
                         "diagnosis": {
@@ -1182,6 +1477,9 @@ async def analyze_image(
                     }},
                     upsert=True,
                 )
+            except PyMongoError as e:
+                mark_db_unavailable(e)
+                logger.warning(f"MongoDB unreachable recording running status for {analysis_id}: {e}")
             except Exception as e:
                 logger.warning(f"Could not record running status for {analysis_id}: {e}")
     try:
@@ -1227,15 +1525,23 @@ async def analyze_image(
         if db is not None:
             try:
                 await db["analyses"].delete_one({"analysis_id": analysis_id})
+            except PyMongoError as e:
+                mark_db_unavailable(e)
             except Exception:
                 pass
         analyses_store.pop(analysis_id, None)
         return analysis
 
     # Attach patient metadata to the response object so it is persisted
+    analysis.primary_timestamp = current_timestamp
+    analysis.uploaded_images = uploaded_images
     if _is_privileged and patient_id and patient_id.strip():
         analysis.patient_id = patient_id.strip()
         analysis.patient_name = (patient_name or "").strip() or None
+
+    # Attach doctor-entered diameter to the response for the frontend D section
+    if _is_privileged and doctor_diameter_mm is not None and doctor_diameter_mm > 0:
+        analysis.doctor_diameter_mm = doctor_diameter_mm
 
     await _save_analysis(
         analysis,
@@ -1288,6 +1594,9 @@ async def cancel_analysis(
                         return {"cancelled": False, "message": "Analysis is not running."}
             except HTTPException:
                 raise
+            except PyMongoError as e:
+                mark_db_unavailable(e)
+                logger.warning(f"MongoDB unreachable in cancel_analysis: {e}")
             except Exception as e:
                 logger.warning(f"DB check in cancel_analysis: {e}")
 
@@ -1308,6 +1617,7 @@ async def cancel_analysis(
     if db is not None:
         try:
             await db["analyses"].delete_one({"analysis_id": analysis_id})
+            await db["uploads"].delete_many({"analysis_id": analysis_id})
         except Exception as e:
             logger.warning(f"Could not remove cancelled analysis from DB: {e}")
 
@@ -1353,12 +1663,19 @@ async def delete_analysis(
                 result = await db["analyses"].delete_one({"analysis_id": analysis_id, "user_id": _user_id_filter(user_id)})
                 if result.deleted_count:
                     deleted = True
+                    await db["uploads"].delete_many({"analysis_id": analysis_id, "user_id": user_id})
                     logger.info(f"Deleted analysis {analysis_id} for user {user_id}")
         except HTTPException:
             raise
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            logger.warning(f"MongoDB unreachable in delete_analysis: {e}")
+            if not deleted:
+                raise HTTPException(status_code=503, detail={"error_code": "database_unavailable", "message": "Database unavailable. Could not delete the analysis."})
         except Exception as e:
             logger.error(f"DB error in delete_analysis: {e}")
-            raise HTTPException(status_code=500, detail={"error_code": "internal_error", "message": "Could not delete the analysis."})
+            if not deleted:
+                raise HTTPException(status_code=500, detail={"error_code": "internal_error", "message": "Could not delete the analysis."})
 
     if not deleted:
         raise HTTPException(status_code=404, detail={"error_code": "analysis_not_found", "message": "Analysis not found."})
@@ -1369,6 +1686,50 @@ async def delete_analysis(
 # ---------------------------------------------------------------------------
 # Patient-scoped endpoints (researcher / practitioner only)
 # ---------------------------------------------------------------------------
+
+_PATIENT_VIEW_EXCLUDED_STATUSES = ("failed", "error", "image_quality_insufficient")
+
+
+def _summarize_patient_records(records: Any) -> list[PatientSummary]:
+    """Build deduplicated PatientSummary list from Mongo docs or in-memory AnalysisResponse records."""
+    patients_map: dict[str, PatientSummary] = {}
+    for rec in records:
+        is_dict = isinstance(rec, dict)
+        upload_count = max(1, len(rec.get("uploaded_images") or [])) if is_dict else max(1, len(getattr(rec, "uploaded_images", []) or []))
+        pid = rec.get("patient_id") if is_dict else getattr(rec, "patient_id", None)
+        if not pid or not isinstance(pid, str) or not pid.strip():
+            continue
+        pid_clean = pid.strip()
+        if pid_clean in patients_map:
+            existing = patients_map[pid_clean]
+            patients_map[pid_clean] = existing.model_copy(update={"upload_count": existing.upload_count + upload_count})
+            continue
+
+        item = _record_to_analysis_list_item(rec)
+        doc_status = item.status or "completed"
+        is_running = (doc_status == "running")
+        diag = rec.get("diagnosis") if is_dict else getattr(rec, "diagnosis", None)
+        diag_info = (diag.get("diagnosis") if isinstance(diag, dict) else getattr(diag, "diagnosis", None)) if diag else None
+        raw_pred = (diag_info.get("prediction") if isinstance(diag_info, dict) else getattr(diag_info, "prediction", None)) if diag_info else None
+        pred = "Still Running..." if is_running else raw_pred
+        raw_conf = (diag_info.get("confidence", 0.0) if isinstance(diag_info, dict) else getattr(diag_info, "confidence", 0.0)) if diag_info else 0.0
+        try:
+            conf = float(raw_conf) if raw_conf is not None else None
+        except (ValueError, TypeError):
+            conf = None
+
+        patients_map[pid_clean] = PatientSummary(
+            patient_id=pid_clean,
+            patient_name=(rec.get("patient_name") if is_dict else getattr(rec, "patient_name", None)) or "",
+            upload_count=upload_count,
+            last_upload=item.timestamp,
+            last_prediction=pred,
+            last_confidence=conf if not is_running else None,
+            status=doc_status,
+            is_running=is_running,
+        )
+    return list(patients_map.values())
+
 
 @app.get("/api/patients/{patient_id}/lookup")
 async def lookup_patient(
@@ -1381,30 +1742,42 @@ async def lookup_patient(
         raise HTTPException(status_code=403, detail="Forbidden: privileged access required.")
 
     user_id = str(current_user.get("id") or current_user.get("_id", ""))
-    db = get_db()
-    if db is None:
-        raise HTTPException(status_code=503, detail="Database unavailable.")
-
     clean_id = patient_id.strip()
     if not clean_id:
         return {"found": False, "patient_id": clean_id, "patient_name": ""}
 
-    doc = await db["analyses"].find_one(
-        {
-            "user_id": _user_id_filter(user_id),
-            "patient_id": {"$regex": f"^{re.escape(clean_id)}$", "$options": "i"},
-            "patient_name": {"$exists": True, "$nin": [None, ""]},
-            "status": {"$nin": ["failed", "error", "image_quality_insufficient"]},
-        },
-        sort=[("_id", -1)],
-    )
+    db = get_db()
+    if db is not None:
+        try:
+            doc = await db["analyses"].find_one(
+                {
+                    "user_id": _user_id_filter(user_id),
+                    "patient_id": {"$regex": f"^{re.escape(clean_id)}$", "$options": "i"},
+                    "patient_name": {"$exists": True, "$nin": [None, ""]},
+                    "status": {"$nin": list(_PATIENT_VIEW_EXCLUDED_STATUSES)},
+                },
+                sort=[("_id", -1)],
+            )
+            if doc and doc.get("patient_name"):
+                return {
+                    "found": True,
+                    "patient_id": doc.get("patient_id") or clean_id,
+                    "patient_name": doc["patient_name"],
+                }
+            return {"found": False, "patient_id": clean_id, "patient_name": ""}
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            logger.warning(f"MongoDB unreachable in lookup_patient, checking in-memory store: {e}")
 
-    if doc and doc.get("patient_name"):
-        return {
-            "found": True,
-            "patient_id": doc.get("patient_id") or clean_id,
-            "patient_name": doc["patient_name"],
-        }
+    for rec in reversed(_iter_in_memory_records(
+        user_id, patient_id=clean_id, exclude_statuses=_PATIENT_VIEW_EXCLUDED_STATUSES
+    )):
+        if getattr(rec, "patient_name", None):
+            return {
+                "found": True,
+                "patient_id": rec.patient_id or clean_id,
+                "patient_name": rec.patient_name,
+            }
 
     return {"found": False, "patient_id": clean_id, "patient_name": ""}
 
@@ -1418,69 +1791,25 @@ async def list_patients(current_user: dict = Depends(get_current_user)):
 
     user_id = str(current_user.get("id") or current_user.get("_id", ""))
     db = get_db()
-    if db is None:
-        raise HTTPException(status_code=503, detail="Database unavailable.")
+    if db is not None:
+        try:
+            cursor = db["analyses"].find({
+                "user_id": _user_id_filter(user_id),
+                "status": {"$nin": list(_PATIENT_VIEW_EXCLUDED_STATUSES)},
+            }).sort("_id", -1)
+            docs = [doc async for doc in cursor]
+            return _summarize_patient_records(docs)
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            logger.warning(f"MongoDB unreachable in list_patients, using in-memory store: {e}")
+        except Exception as e:
+            logger.error(f"Error fetching patient list: {e}")
+            raise HTTPException(status_code=500, detail="Could not retrieve patient list.")
 
-    patients_map: dict[str, PatientSummary] = {}
-    try:
-        cursor = db["analyses"].find({
-            "user_id": _user_id_filter(user_id),
-            "status": {"$nin": ["failed", "error", "image_quality_insufficient"]},
-        }).sort("_id", -1)
-
-        async for doc in cursor:
-            pid = doc.get("patient_id")
-            if not pid or not isinstance(pid, str) or not pid.strip():
-                continue
-            pid_clean = pid.strip()
-            if pid_clean in patients_map:
-                existing = patients_map[pid_clean]
-                patients_map[pid_clean] = existing.model_copy(update={"upload_count": existing.upload_count + 1})
-                continue
-
-            diag_meta = (doc.get("diagnosis") or {}).get("metadata") or {}
-            diag_info = (doc.get("diagnosis") or {}).get("diagnosis") or {}
-
-            raw_ts = diag_meta.get("timestamp")
-            ts = None
-            if isinstance(raw_ts, str):
-                try:
-                    ts = datetime.fromisoformat(raw_ts)
-                except Exception:
-                    pass
-            elif isinstance(raw_ts, datetime):
-                ts = raw_ts
-            if ts is None:
-                if "_id" in doc and hasattr(doc["_id"], "generation_time"):
-                    ts = doc["_id"].generation_time
-                else:
-                    ts = datetime.now(timezone.utc)
-
-            raw_conf = diag_info.get("confidence", 0.0)
-            try:
-                conf = float(raw_conf) if raw_conf is not None else None
-            except (ValueError, TypeError):
-                conf = None
-
-            doc_status = doc.get("status") or "completed"
-            is_running = (doc_status == "running")
-            pred = "Still Running..." if is_running else diag_info.get("prediction")
-
-            patients_map[pid_clean] = PatientSummary(
-                patient_id=pid_clean,
-                patient_name=doc.get("patient_name") or "",
-                upload_count=1,
-                last_upload=ts,
-                last_prediction=pred,
-                last_confidence=conf if not is_running else None,
-                status=doc_status,
-                is_running=is_running,
-            )
-    except Exception as e:
-        logger.error(f"Error fetching patient list: {e}")
-        raise HTTPException(status_code=500, detail="Could not retrieve patient list.")
-
-    return list(patients_map.values())
+    in_mem = list(reversed(_iter_in_memory_records(
+        user_id, exclude_statuses=_PATIENT_VIEW_EXCLUDED_STATUSES
+    )))
+    return _summarize_patient_records(in_mem)
 
 
 @app.get("/api/patients/{patient_id}/history", response_model=list[AnalysisListItem])
@@ -1496,77 +1825,37 @@ async def get_patient_history(
         raise HTTPException(status_code=403, detail="Forbidden: privileged access required.")
 
     user_id = str(current_user.get("id") or current_user.get("_id", ""))
-    db = get_db()
-    if db is None:
-        raise HTTPException(status_code=503, detail="Database unavailable.")
-
     clean_id = patient_id.strip()
-    items: list[AnalysisListItem] = []
-    try:
-        cursor = db["analyses"].find(
-            {
-                "user_id": _user_id_filter(user_id),
-                "patient_id": {"$regex": f"^{re.escape(clean_id)}$", "$options": "i"},
-                "status": {"$nin": ["failed", "error", "image_quality_insufficient"]},
-            }
-        ).sort("_id", 1)  # chronological order for evolution timeline
-        async for doc in cursor:
-            try:
-                diagnosis = doc.get("diagnosis") or {}
-                diag_meta = diagnosis.get("metadata") or {}
-                diag_info = diagnosis.get("diagnosis") or {}
-                status = str(doc.get("status") or "completed")
-
-                orig_url = doc.get("original_image_url") or ""
-                image_name = (
-                    diag_meta.get("image_id")
-                    or (Path(orig_url).name if orig_url else None)
-                    or doc.get("analysis_id", "Unknown")
-                )
-
-                prediction = (
-                    str(diag_info["prediction"]) if diag_info.get("prediction")
-                    else status.replace("_", " ").title() if status else "Unknown"
-                )
-
-                raw_conf = diag_info.get("confidence", 0.0)
+    db = get_db()
+    if db is not None:
+        try:
+            cursor = db["analyses"].find(
+                {
+                    "user_id": _user_id_filter(user_id),
+                    "patient_id": {"$regex": f"^{re.escape(clean_id)}$", "$options": "i"},
+                    "status": {"$nin": list(_PATIENT_VIEW_EXCLUDED_STATUSES)},
+                }
+            ).sort("_id", 1)
+            items: list[AnalysisListItem] = []
+            async for doc in cursor:
                 try:
-                    confidence = float(raw_conf) if raw_conf is not None else 0.0
-                except (ValueError, TypeError):
-                    confidence = 0.0
+                    items.append(_record_to_analysis_list_item(doc))
+                except Exception as e:
+                    logger.warning(f"Skipping doc {doc.get('analysis_id')} in patient history: {e}")
+            return items
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            logger.warning(f"MongoDB unreachable in get_patient_history, using in-memory store: {e}")
+        except Exception as e:
+            logger.error(f"Error fetching patient history for {patient_id}: {e}")
+            raise HTTPException(status_code=500, detail="Could not retrieve patient history.")
 
-                raw_ts = diag_meta.get("timestamp")
-                ts = None
-                if isinstance(raw_ts, str):
-                    try:
-                        ts = datetime.fromisoformat(raw_ts)
-                    except Exception:
-                        pass
-                elif isinstance(raw_ts, datetime):
-                    ts = raw_ts
-                if ts is None:
-                    if "_id" in doc and hasattr(doc["_id"], "generation_time"):
-                        ts = doc["_id"].generation_time
-                    else:
-                        ts = datetime.now(timezone.utc)
-
-                items.append(AnalysisListItem(
-                    analysis_id=doc["analysis_id"],
-                    image_name=image_name,
-                    prediction=prediction,
-                    confidence=confidence,
-                    timestamp=ts,
-                    status=status,
-                    patient_id=doc.get("patient_id"),
-                    patient_name=doc.get("patient_name"),
-                ))
-            except Exception as e:
-                logger.warning(f"Skipping doc {doc.get('analysis_id')} in patient history: {e}")
-    except Exception as e:
-        logger.error(f"Error fetching patient history for {patient_id}: {e}")
-        raise HTTPException(status_code=500, detail="Could not retrieve patient history.")
-
-    return items
+    return [
+        _record_to_analysis_list_item(rec)
+        for rec in _iter_in_memory_records(
+            user_id, patient_id=clean_id, exclude_statuses=_PATIENT_VIEW_EXCLUDED_STATUSES
+        )
+    ]
 
 
 

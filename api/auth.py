@@ -20,8 +20,9 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Header
 from pydantic import BaseModel, Field
 from bson.objectid import ObjectId
+from pymongo.errors import PyMongoError
 
-from .db import get_db
+from .db import get_db, mark_db_unavailable
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,7 @@ async def seed_admin():
         logger.warning("MongoDB unavailable — skipping admin seed.")
         return
 
-    # ── Indexes ──────────────────────────────────────────────────────────────
+    # ── Indexes & seeding ─────────────────────────────────────────────────────
     try:
         await db["users"].create_index("email", unique=True, background=True)
         await db["pending_registrations"].create_index(
@@ -102,56 +103,59 @@ async def seed_admin():
         await db["sessions"].create_index(
             "expires_at_dt", expireAfterSeconds=0, background=True
         )
+
+        # ── Seed admin user ──────────────────────────────────────────────────
+        admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
+        admin_pass  = os.getenv("ADMIN_INITIAL_PASSWORD", "")
+        if admin_email and admin_pass:
+            existing = await db["users"].find_one({"email": admin_email})
+            if not existing:
+                await db["users"].insert_one({
+                    "first_name": "System",
+                    "last_name":  "Administrator",
+                    "phone":      "",
+                    "email":      admin_email,
+                    "password_hash": _hash_password(admin_pass),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "role":       "admin",
+                })
+                logger.info(f"Seeded admin user: {admin_email}")
+            else:
+                # Ensure role is always 'admin'
+                await db["users"].update_one(
+                    {"email": admin_email}, {"$set": {"role": "admin"}}
+                )
+
+        # ── Seed test account ────────────────────────────────────────────────
+        # A test account works exactly like a practitioner but evolution calculations
+        # ignore prior uploads (no longitudinal baseline injected into the pipeline).
+        test_email = os.getenv("TEST_ACCOUNT_EMAIL", "").strip().lower()
+        test_pass  = os.getenv("TEST_ACCOUNT_PASSWORD", "")
+        if test_email and test_pass:
+            existing_test = await db["users"].find_one({"email": test_email})
+            if not existing_test:
+                await db["users"].insert_one({
+                    "first_name": "Test",
+                    "last_name":  "Account",
+                    "phone":      "",
+                    "email":      test_email,
+                    "password_hash": _hash_password(test_pass),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "role":       "practitioner",
+                    "is_test_account": True,
+                })
+                logger.info(f"Seeded test account: {test_email}")
+            else:
+                # Keep the is_test_account flag in sync
+                await db["users"].update_one(
+                    {"email": test_email},
+                    {"$set": {"role": "practitioner", "is_test_account": True}},
+                )
+    except PyMongoError as e:
+        mark_db_unavailable(e)
+        logger.warning(f"MongoDB unreachable during admin seed — skipping startup setup: {e}")
     except Exception as e:
-        logger.warning(f"Index creation warning: {e}")
-
-    # ── Seed admin user ───────────────────────────────────────────────────────
-    admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
-    admin_pass  = os.getenv("ADMIN_INITIAL_PASSWORD", "")
-    if admin_email and admin_pass:
-        existing = await db["users"].find_one({"email": admin_email})
-        if not existing:
-            await db["users"].insert_one({
-                "first_name": "System",
-                "last_name":  "Administrator",
-                "phone":      "",
-                "email":      admin_email,
-                "password_hash": _hash_password(admin_pass),
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "role":       "admin",
-            })
-            logger.info(f"Seeded admin user: {admin_email}")
-        else:
-            # Ensure role is always 'admin'
-            await db["users"].update_one(
-                {"email": admin_email}, {"$set": {"role": "admin"}}
-            )
-
-    # ── Seed test account ────────────────────────────────────────────────────
-    # A test account works exactly like a practitioner but evolution calculations
-    # ignore prior uploads (no longitudinal baseline injected into the pipeline).
-    test_email = os.getenv("TEST_ACCOUNT_EMAIL", "").strip().lower()
-    test_pass  = os.getenv("TEST_ACCOUNT_PASSWORD", "")
-    if test_email and test_pass:
-        existing_test = await db["users"].find_one({"email": test_email})
-        if not existing_test:
-            await db["users"].insert_one({
-                "first_name": "Test",
-                "last_name":  "Account",
-                "phone":      "",
-                "email":      test_email,
-                "password_hash": _hash_password(test_pass),
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "role":       "practitioner",
-                "is_test_account": True,
-            })
-            logger.info(f"Seeded test account: {test_email}")
-        else:
-            # Keep the is_test_account flag in sync
-            await db["users"].update_one(
-                {"email": test_email},
-                {"$set": {"role": "practitioner", "is_test_account": True}},
-            )
+        logger.warning(f"Admin seed warning: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -616,6 +620,8 @@ async def update_me(
         new_email = _validate_email(body.email)
         if new_email != current_user["email"]:
             db = get_db()
+            if db is None:
+                raise HTTPException(status_code=503, detail="Database unavailable.")
             clash = await db["users"].find_one({
                 "email": new_email,
                 "_id":   {"$ne": ObjectId(current_user["id"])},
@@ -631,6 +637,8 @@ async def update_me(
         raise HTTPException(status_code=422, detail="No fields to update.")
 
     db = get_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database unavailable.")
     obj_id = ObjectId(current_user["id"])
     await db["users"].update_one({"_id": obj_id}, {"$set": updates})
     row = await db["users"].find_one({"_id": obj_id})
@@ -688,8 +696,12 @@ async def logout(authorization: str = Header(...)):
     token = authorization[7:]
     db = get_db()
     if db is not None:
-        await db["sessions"].update_one(
-            {"token": token},
-            {"$set": {"is_active": False, "revoked_at": datetime.now(timezone.utc).isoformat()}},
-        )
+        try:
+            await db["sessions"].update_one(
+                {"token": token},
+                {"$set": {"is_active": False, "revoked_at": datetime.now(timezone.utc).isoformat()}},
+            )
+        except PyMongoError as e:
+            mark_db_unavailable(e)
+            logger.warning(f"Could not revoke session in MongoDB during logout: {e}")
     return {"message": "Logged out successfully."}

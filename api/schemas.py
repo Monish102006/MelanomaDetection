@@ -174,10 +174,34 @@ class EvolutionChangesOut(BaseModel):
     other: str = "Not assessed"
 
 
+class UploadedImageOut(BaseModel):
+    upload_id: str
+    image_name: str
+    image_url: str
+    role: str
+    timestamp: Optional[str] = None
+    timeline_status: str
+    uploaded_at: str
+
+
+class EvolutionImageOut(BaseModel):
+    upload_id: Optional[str] = None
+    analysis_id: Optional[str] = None
+    image_name: str
+    image_url: str
+    source: str
+    role: str
+    timestamp: Optional[str] = None
+    timeline_status: str = "skipped"
+
+
 class EvolutionComparisonOut(BaseModel):
     images_compared: int
     time_interval: str
     same_lesion_confidence: float
+    method: Optional[str] = None
+    images: List[EvolutionImageOut] = Field(default_factory=list)
+    timeline_complete: bool = False
 
 
 class EvolutionOut(BaseModel):
@@ -208,6 +232,8 @@ class AnalysisResponse(BaseModel):
     report: Optional[ReportOut] = None
     evolution_assessment: Optional[EvolutionOut] = None
     original_image_url: Optional[str] = None
+    primary_timestamp: Optional[str] = None
+    uploaded_images: List[UploadedImageOut] = Field(default_factory=list)
     flags: List[str] = Field(default_factory=list)
     error_code: Optional[str] = None
     message: Optional[str] = None
@@ -219,6 +245,8 @@ class AnalysisResponse(BaseModel):
     patient_name: Optional[str] = None
     # Internal: owning user — not exposed in public serialisation
     user_id: Optional[str] = None
+    # Doctor-measured diameter override for the D parameter (privileged users only)
+    doctor_diameter_mm: Optional[float] = None
 
 
 class AnalysisListItem(BaseModel):
@@ -229,6 +257,7 @@ class AnalysisListItem(BaseModel):
     confidence: float
     timestamp: datetime
     status: str
+    upload_count: int = 1
     # Patient context — populated only for researcher/practitioner uploads
     patient_id: Optional[str] = None
     patient_name: Optional[str] = None

@@ -64,8 +64,9 @@ rag_pipeline/documents_metadata.json
 test_images/
 PDFS/
 git_diff_output.txt
-/tests
+/tests/*
 !tests/test_scale_calibration.py
+!tests/test_db_connectivity.py
 # ── Windows system files ──────────────────────────────────
 desktop.ini
 

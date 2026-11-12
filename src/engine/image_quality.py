@@ -22,8 +22,8 @@ class ImageQualityResult:
 def check_image_quality(
     image: np.ndarray,
     *,
-    min_width: int = 256,
-    min_height: int = 256,
+    min_width: int = 32,
+    min_height: int = 32,
     max_aspect_ratio: float = 4.0,
     min_laplacian_variance: float = 5.0,
     max_extreme_pixel_ratio: float = 0.98,
@@ -94,6 +94,8 @@ def check_image_quality(
         )
 
     warnings = []
+    if width < 256 or height < 256:
+        warnings.append("Image resolution is below 256px; fine morphological measurements may be less precise.")
     if dark_ratio > 0.20 or bright_ratio > 0.20:
         warnings.append("Lighting is uneven; measurements may be less reliable.")
     return ImageQualityResult(True, "Image accepted.", warnings=warnings, metrics=metrics)

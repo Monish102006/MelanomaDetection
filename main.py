@@ -17,7 +17,7 @@ Usage:
 import sys
 import logging
 from pathlib import Path
-
+import os
 
 def print_usage():
     print(__doc__)
@@ -25,15 +25,8 @@ def print_usage():
 
 
 def main():
-    import os
-    env_path = Path(".env")
-    if env_path.exists():
-        with open(env_path, "r") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    key, val = line.split("=", 1)
-                    os.environ[key.strip()] = val.strip()
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 
     if len(sys.argv) < 2:
         print_usage()
